@@ -1,0 +1,527 @@
+/* ============================================================
+   NexusPortal – Dark theme with cyan-blue portal accents
+   ============================================================ */
+
+/* --- Reset & base --- */
+*,
+*::before,
+*::after {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+:root {
+    /* Palette */
+    --bg-primary: #0f1923;
+    --bg-secondary: #132232;
+    --bg-card: #1a2d42;
+    --bg-card-hover: #213a52;
+    --border-card: #2a4560;
+
+    --accent: #3bb8e0;
+    --accent-light: #7dd3fc;
+    --accent-dark: #1a8fb0;
+
+    --text-primary: #e8e8e8;
+    --text-secondary: #a0a8b8;
+    --text-muted: #6b7280;
+
+    --danger: #e74c3c;
+    --danger-hover: #ff6b5b;
+
+    --radius: 8px;
+    --radius-lg: 12px;
+
+    font-family:
+        -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+        sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+}
+
+body {
+    min-height: 100vh;
+    overflow: hidden;
+}
+
+/* --- App shell --- */
+.app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    max-width: 880px;
+    overflow: hidden;
+    margin: 0 auto;
+}
+
+/* --- Header --- */
+.header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 24px 10px;
+    border-bottom: 1px solid rgba(59, 184, 224, 0.15);
+}
+
+.header-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.header-logo {
+    width: 32px;
+    height: 32px;
+    object-fit: contain;
+}
+
+.header-title {
+    font-size: 1.3rem;
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: 0.5px;
+}
+
+.icon-btn {
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 6px;
+    border-radius: var(--radius);
+    transition:
+        color 0.15s,
+        background 0.15s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.icon-btn:hover {
+    color: var(--accent);
+    background: rgba(255, 255, 255, 0.05);
+}
+
+/* --- Settings panel --- */
+.settings-panel {
+    padding: 12px 24px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-card);
+    transition: all 0.2s ease;
+}
+
+.settings-panel.hidden {
+    display: none;
+}
+
+.settings-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.settings-option input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+    cursor: pointer;
+}
+
+/* --- Sections --- */
+.section {
+    padding: 10px 24px 6px;
+}
+
+.section-title {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+}
+
+/* --- Account area --- */
+.sign-in-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    padding: 12px 20px;
+    background: var(--bg-card);
+    border: 1px dashed var(--border-card);
+    border-radius: var(--radius-lg);
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+    font-family: inherit;
+    cursor: pointer;
+    transition:
+        border-color 0.15s,
+        color 0.15s,
+        background 0.15s;
+}
+
+.sign-in-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--bg-card-hover);
+}
+
+/* Account bar (compact horizontal) */
+.account-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-lg);
+}
+
+.account-bar-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--bg-secondary);
+    border: 2px solid var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.8rem;
+    color: var(--accent);
+    flex-shrink: 0;
+    font-weight: 600;
+}
+
+.account-bar-name {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 160px;
+}
+
+.account-bar-select {
+    padding: 3px 8px;
+    font-size: 0.82rem;
+    font-family: inherit;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius);
+    cursor: pointer;
+    outline: none;
+    max-width: 180px;
+}
+
+.account-bar-select:focus {
+    border-color: var(--accent);
+}
+
+.account-bar-sep {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    flex-shrink: 0;
+}
+
+.account-bar-label {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.account-bar-char {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.account-bar-add {
+    background: none;
+    border: 1px dashed var(--border-card);
+    color: var(--text-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1rem;
+    cursor: pointer;
+    flex-shrink: 0;
+    font-family: inherit;
+    transition:
+        border-color 0.15s,
+        color 0.15s;
+}
+
+.account-bar-add:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.account-bar-logout {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    cursor: pointer;
+    flex-shrink: 0;
+    font-family: inherit;
+    transition:
+        color 0.15s,
+        background 0.15s;
+}
+
+.account-bar-logout:hover {
+    color: var(--danger-hover);
+    background: rgba(231, 76, 60, 0.1);
+}
+
+/* --- Launch section --- */
+.launch-section {
+    padding: 12px 24px;
+    margin-top: auto;
+    display: flex;
+    justify-content: center;
+}
+
+.play-btn {
+    width: 100%;
+    padding: 12px 40px;
+    font-size: 1.15rem;
+    font-weight: 700;
+    font-family: inherit;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: #0f1923;
+    background: linear-gradient(
+        135deg,
+        var(--accent-light),
+        var(--accent),
+        var(--accent-dark)
+    );
+    border: none;
+    border-radius: var(--radius-lg);
+    cursor: pointer;
+    transition:
+        filter 0.15s,
+        transform 0.1s,
+        box-shadow 0.15s;
+    box-shadow: 0 4px 16px rgba(59, 184, 224, 0.25);
+}
+
+.play-btn:hover:not(:disabled) {
+    filter: brightness(1.1);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 24px rgba(59, 184, 224, 0.35);
+}
+
+.play-btn:active:not(:disabled) {
+    transform: translateY(0);
+    filter: brightness(0.95);
+    box-shadow: 0 2px 8px rgba(59, 184, 224, 0.2);
+}
+
+.play-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    box-shadow: none;
+}
+
+/* --- Status bar --- */
+.status-bar {
+    padding: 8px 24px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    background: var(--bg-secondary);
+}
+
+#status-text {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+/* --- PSA banner --- */
+.psa-banner {
+    width: 100%;
+    padding: 10px 24px;
+    background: rgba(59, 184, 224, 0.12);
+    border-left: 3px solid var(--accent);
+    font-size: 0.85rem;
+    color: var(--accent-light);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.psa-banner.hidden {
+    display: none !important;
+}
+
+/* --- News section --- */
+.news-section {
+    padding: 10px 24px 6px;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.news-grid {
+    display: flex;
+    flex: 1;
+    overflow-x: auto;
+    gap: 12px;
+    padding-top: 4px;
+    padding-bottom: 12px;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    align-items: stretch;
+}
+
+.news-grid::-webkit-scrollbar {
+    height: 6px;
+}
+
+.news-grid::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.news-grid::-webkit-scrollbar-thumb {
+    background: var(--border-card);
+    border-radius: 3px;
+}
+
+/* --- News cards --- */
+.news-card {
+    min-width: 240px;
+    max-width: 240px;
+    flex-shrink: 0;
+    scroll-snap-align: start;
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    cursor: pointer;
+    transition:
+        border-color 0.15s,
+        background 0.15s,
+        transform 0.15s;
+    display: flex;
+    flex-direction: column;
+}
+
+.news-card:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--accent-dark);
+    transform: translateY(-2px);
+}
+
+.news-card-image {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    display: block;
+    background: var(--bg-secondary);
+}
+
+.news-card-body {
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+}
+
+.news-card-category {
+    font-size: 0.65rem;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--accent);
+    font-weight: 600;
+    margin-bottom: 4px;
+}
+
+.news-card-title {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.3;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.news-card-date {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    margin-top: 6px;
+}
+
+/* --- News skeleton loading --- */
+.news-skeleton {
+    min-width: 240px;
+    max-width: 240px;
+    flex-shrink: 0;
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+}
+
+.news-skeleton-shimmer {
+    background: linear-gradient(
+        90deg,
+        var(--bg-card) 0%,
+        var(--bg-card-hover) 50%,
+        var(--bg-card) 100%
+    );
+    background-size: 400px 100%;
+    height: 100%;
+    animation: shimmer 1.5s infinite;
+}
+
+@keyframes shimmer {
+    from {
+        background-position: -200px 0;
+    }
+    to {
+        background-position: 200px 0;
+    }
+}
+
+/* --- Utility --- */
+.hidden {
+    display: none !important;
+}
+
+/* --- Scrollbar (for account list if many accounts) --- */
+::-webkit-scrollbar {
+    width: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--border-card);
+    border-radius: 3px;
+}
