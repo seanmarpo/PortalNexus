@@ -28,22 +28,29 @@ fn game_data_dir() -> Result<PathBuf, String> {
 
 /// Find a compatible Java binary for RuneLite.
 ///
-/// RuneLite requires Java 11 or 17.  LWJGL 3.3.2's native libraries crash
-/// on Java 21+ (dispatch.c LOAD_ERROR assertion).  We therefore try hard to
-/// find Java 17 first, then 11, before falling back to whatever is available.
+/// RuneLite supports Java 11, 17, and 21.  We prefer newer versions.
 ///
 /// Search order:
-/// 1. JRE bundled with the standalone RuneLite.app (macOS only, guaranteed compatible)
-/// 2. `/usr/libexec/java_home -v 17` (macOS – request Java 17 specifically)
-/// 3. `/usr/libexec/java_home -v 11` (macOS – request Java 11 as fallback)
-/// 2–3. `/usr/lib/jvm/java-{17,11}-openjdk*/bin/java` (Linux – Debian/Ubuntu/Arch/Fedora)
+/// 0. Previously downloaded JRE in `~/.nexusportal/jre/` (auto-downloaded)
+/// 1. JRE bundled with the standalone RuneLite.app (macOS only)
+/// 2–3. Platform-specific versioned JVM paths (macOS: java_home, Linux: /usr/lib/jvm/)
 /// 4. `JAVA_HOME/bin/java` if set
-/// 5. `/usr/libexec/java_home` (macOS – system default, last resort)
-/// 5. `/usr/lib/jvm/default{,-java}/bin/java` (Linux – system default symlinks)
-/// 6. Common Homebrew paths (macOS) / Snap + system paths (Linux)
+/// 5. Platform-specific system default JVM
+/// 6. Common well-known paths (Homebrew on macOS, Snap on Linux)
 /// 7. `java` in PATH
+///
+/// Returns `Err` if no Java is found anywhere (caller should auto-download).
 fn find_compatible_java() -> Result<String, String> {
-    // 1. JRE bundled with RuneLite.app (macOS only, Java 17, guaranteed compatible)
+    // 0. Check for previously auto-downloaded JRE
+    if let Ok(data_dir) = game_data_dir() {
+        let cached_java = data_dir.join("jre").join("bin").join("java");
+        if cached_java.exists() {
+            info!("Using cached JRE: {}", cached_java.display());
+            return Ok(cached_java.to_string_lossy().into_owned());
+        }
+    }
+
+    // 1. JRE bundled with RuneLite.app (macOS only)
     #[cfg(target_os = "macos")]
     {
         let runelite_jre =
@@ -81,10 +88,13 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 2–3. Linux: check well-known JVM paths for Java 17 and 11
+    // 2–3. Linux: check well-known JVM paths (prefer 21, then 17, then 11)
     #[cfg(target_os = "linux")]
     {
         let linux_jvm_paths = [
+            "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
+            "/usr/lib/jvm/java-21-openjdk/bin/java",
+            "/usr/lib/jvm/java-21/bin/java",
             "/usr/lib/jvm/java-17-openjdk-amd64/bin/java",
             "/usr/lib/jvm/java-17-openjdk/bin/java",
             "/usr/lib/jvm/java-17/bin/java",
@@ -101,19 +111,17 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 4. JAVA_HOME (user override – they presumably know what they're doing)
+    // 4. JAVA_HOME (user override)
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let candidate = PathBuf::from(&java_home).join("bin").join("java");
         if candidate.exists() {
-            warn!(
-                "Using JAVA_HOME ({java_home}) – may not be compatible with RuneLite if not Java 11/17"
-            );
+            info!("Using JAVA_HOME: {}", candidate.display());
             return Ok(candidate.to_string_lossy().into_owned());
         }
         warn!("JAVA_HOME is set ({java_home}) but bin/java not found there");
     }
 
-    // 5. macOS: system default (might be Java 21+, which can cause issues)
+    // 5. macOS: system default
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = Command::new("/usr/libexec/java_home").output() {
@@ -121,17 +129,14 @@ fn find_compatible_java() -> Result<String, String> {
                 let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let candidate = PathBuf::from(&home).join("bin").join("java");
                 if candidate.exists() {
-                    warn!(
-                        "Falling back to system default Java: {} – RuneLite may crash if this is Java 21+",
-                        candidate.display()
-                    );
+                    info!("Using system default Java: {}", candidate.display());
                     return Ok(candidate.to_string_lossy().into_owned());
                 }
             }
         }
     }
 
-    // 5. Linux: system default JVM symlinks (version unknown)
+    // 5. Linux: system default JVM symlinks
     #[cfg(target_os = "linux")]
     {
         let linux_defaults = [
@@ -141,7 +146,7 @@ fn find_compatible_java() -> Result<String, String> {
         for path in &linux_defaults {
             let p = PathBuf::from(path);
             if p.exists() {
-                warn!("Falling back to system default Java: {path} – RuneLite may crash if this is Java 21+");
+                info!("Using system default Java: {path}");
                 return Ok(path.to_string());
             }
         }
@@ -178,9 +183,146 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 7. Last resort
-    warn!("Falling back to 'java' from PATH – version unknown");
-    Ok("java".to_string())
+    // 7. Check if `java` exists in PATH
+    if let Ok(output) = Command::new("which").arg("java").output() {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                info!("Found java in PATH: {path}");
+                return Ok(path);
+            }
+        }
+    }
+
+    Err("No Java installation found".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// JRE auto-download
+// ---------------------------------------------------------------------------
+
+/// Download a portable JRE 21 from Eclipse Adoptium (Temurin) and cache it
+/// in `~/.nexusportal/jre/`.  Returns the path to `jre/bin/java`.
+async fn download_jre() -> Result<String, String> {
+    let data_dir = game_data_dir()?;
+    let jre_dir = data_dir.join("jre");
+    let java_bin = jre_dir.join("bin").join("java");
+
+    // Already downloaded?
+    if java_bin.exists() {
+        info!("Cached JRE found: {}", java_bin.display());
+        return Ok(java_bin.to_string_lossy().into_owned());
+    }
+
+    // Determine platform
+    let (os, arch) = platform_for_adoptium()?;
+
+    let url = format!(
+        "https://api.adoptium.net/v3/binary/latest/21/ga/{os}/{arch}/jre/hotspot/normal/eclipse"
+    );
+
+    info!("Downloading JRE 21 from Adoptium ({os}/{arch})…");
+
+    let client = reqwest::Client::builder()
+        .user_agent("NexusPortal/0.1")
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("JRE download request failed: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "JRE download failed with status: {}",
+            response.status()
+        ));
+    }
+
+    let tarball_path = data_dir.join("jre-download.tar.gz");
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read JRE download: {e}"))?;
+
+    info!(
+        "Downloaded JRE ({} MB), extracting…",
+        bytes.len() / (1024 * 1024)
+    );
+
+    fs::write(&tarball_path, &bytes).map_err(|e| format!("Failed to write JRE tarball: {e}"))?;
+
+    // Extract to a temp directory first, then move into place.
+    // Adoptium tarballs contain a top-level directory like `jdk-21.0.3+9-jre/`.
+    let extract_tmp = data_dir.join("jre-extract-tmp");
+    if extract_tmp.exists() {
+        let _ = fs::remove_dir_all(&extract_tmp);
+    }
+    fs::create_dir_all(&extract_tmp)
+        .map_err(|e| format!("Failed to create temp extract dir: {e}"))?;
+
+    let status = Command::new("tar")
+        .args(["xzf"])
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&extract_tmp)
+        .status()
+        .map_err(|e| format!("Failed to run tar: {e}"))?;
+
+    if !status.success() {
+        return Err("tar extraction failed".to_string());
+    }
+
+    // Find the extracted top-level directory (e.g. `jdk-21.0.3+9-jre`)
+    let extracted_dir = fs::read_dir(&extract_tmp)
+        .map_err(|e| format!("Failed to read extract dir: {e}"))?
+        .filter_map(|e| e.ok())
+        .find(|e| e.path().is_dir())
+        .ok_or("No directory found in extracted JRE tarball")?;
+
+    // Move into final location
+    if jre_dir.exists() {
+        let _ = fs::remove_dir_all(&jre_dir);
+    }
+    fs::rename(extracted_dir.path(), &jre_dir)
+        .map_err(|e| format!("Failed to move extracted JRE into place: {e}"))?;
+
+    // Clean up
+    let _ = fs::remove_dir_all(&extract_tmp);
+    let _ = fs::remove_file(&tarball_path);
+
+    if !java_bin.exists() {
+        return Err(format!(
+            "JRE extracted but bin/java not found at {}",
+            java_bin.display()
+        ));
+    }
+
+    info!("JRE 21 installed to {}", jre_dir.display());
+    Ok(java_bin.to_string_lossy().into_owned())
+}
+
+/// Map the current platform to Adoptium API values.
+fn platform_for_adoptium() -> Result<(&'static str, &'static str), String> {
+    let os = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        return Err("Unsupported OS for JRE auto-download".to_string());
+    };
+
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        return Err("Unsupported architecture for JRE auto-download".to_string());
+    };
+
+    Ok((os, arch))
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +511,10 @@ fn launch_runelite_app(
 /// **Strategy 2**: Download RuneLite.jar and launch via `java -jar`.
 ///
 /// Mirrors Bolt's approach:
-///   java -Duser.home={data_dir} -jar runelite.jar -J-Duser.home={data_dir}
+///   java -Duser.home={data_dir} -jar runelite.jar --launch-mode=REFLECT
+///
+/// If no system Java is found, automatically downloads a portable JRE 21
+/// from Eclipse Adoptium and caches it in `~/.nexusportal/jre/`.
 ///
 /// Also sets `HOME={data_dir}` (matching Bolt's `setenv("HOME", ..., true)`).
 async fn launch_runelite_jar(
@@ -378,7 +523,16 @@ async fn launch_runelite_jar(
     display_name: &str,
 ) -> Result<String, String> {
     let jar = ensure_runelite_jar().await?;
-    let java = find_compatible_java()?;
+
+    // Try to find system Java; if not found, auto-download JRE 21
+    let java = match find_compatible_java() {
+        Ok(path) => path,
+        Err(e) => {
+            info!("No system Java found ({e}), downloading JRE 21…");
+            download_jre().await?
+        }
+    };
+
     let data_dir = game_data_dir()?;
     let user_home = data_dir.to_string_lossy().to_string();
 

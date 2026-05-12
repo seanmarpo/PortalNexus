@@ -110,40 +110,51 @@ This was the biggest gotcha. Jagex uses a **two-step** OAuth2 flow, not a standa
 4. `GET {API}/users/{sub}/displayName` with `Authorization: Bearer {access_token}` → user profile
 5. `GET {AUTH_API}/accounts` with `Authorization: Bearer {sessionId}` → game accounts
 
-### Java Discovery (macOS)
+### Java Discovery
 
-**IMPORTANT: RuneLite requires Java 11 or 17.** LWJGL 3.3.2's native libraries
-crash on Java 21+ with an assertion failure in `dispatch.c` (`LOAD_ERROR` at
-line 74 — `snprintf` buffer truncation).  The standalone RuneLite.app bundles
-its own JRE 17 and avoids this entirely.
+RuneLite supports Java 11, 17, and 21.  Bolt's Flatpak bundles OpenJDK 21,
+confirming that the older LWJGL 3.3.2 Java 21+ incompatibility has been resolved.
 
-Our `find_compatible_java()` function prioritises compatible versions:
-1. JRE bundled with RuneLite.app (`/Applications/RuneLite.app/Contents/Resources/jre/bin/java`)
-2. `/usr/libexec/java_home -v 17` (request Java 17 specifically)
-3. `/usr/libexec/java_home -v 11` (request Java 11)
+Our `find_compatible_java()` function searches in priority order:
+0. Previously auto-downloaded JRE in `~/.nexusportal/jre/`
+1. JRE bundled with RuneLite.app (macOS only)
+2–3. Platform-specific versioned JVM paths:
+   - macOS: `/usr/libexec/java_home -v {17,11}`
+   - Linux: `/usr/lib/jvm/java-{21,17,11}-openjdk*/bin/java`
 4. `JAVA_HOME/bin/java` (user override)
-5. System default via `/usr/libexec/java_home` (may be incompatible)
-6. Homebrew well-known paths (openjdk@17, openjdk@11, then generic)
-7. `java` in PATH (last resort)
+5. Platform-specific system defaults:
+   - macOS: `/usr/libexec/java_home`
+   - Linux: `/usr/lib/jvm/default{,-java}/bin/java`
+6. Well-known paths (macOS: Homebrew, Linux: Snap + /usr/bin)
+7. `java` in PATH
+
+If no Java is found at all, `download_jre()` automatically downloads a
+portable JRE 21 from Eclipse Adoptium (Temurin) to `~/.nexusportal/jre/`.
+This is a ~45 MB one-time download, cached for subsequent launches.
+Essential for immutable distros like Bazzite where system Java isn't available.
 
 ### RuneLite Launch (two-strategy approach)
 
-**Strategy 1 — Standalone RuneLite.app** (preferred, matches official Jagex Launcher):
+**Strategy 1 — Standalone RuneLite.app** (macOS only, preferred, matches official Jagex Launcher):
 - If `/Applications/RuneLite.app` exists, launch its native binary directly:
   `/Applications/RuneLite.app/Contents/MacOS/RuneLite`
 - The .app is a native Mach-O binary that bundles JRE 17 and uses
   `-Drunelite.launcher.nojvm=true` (client runs in-process, no child JVM)
 - Only JX_* env vars are set — no arguments, no `user.home` override
+- Child process is detached via `setsid()` (matches Bolt)
 - This is exactly what the official Jagex Launcher does (confirmed via its logs)
 
-**Strategy 2 — `java -jar runelite.jar`** (fallback if RuneLite.app not installed):
+**Strategy 2 — `java -jar runelite.jar`** (fallback on macOS, only strategy on Linux):
 ```
-{java_17_binary} -Duser.home={game_data_dir} -jar {runelite.jar} -J-Duser.home={game_data_dir}
+{java_binary} -Duser.home={game_data_dir} -jar {runelite.jar} --launch-mode=REFLECT
 ```
 Environment: `HOME={game_data_dir}`, `JX_SESSION_ID`, `JX_CHARACTER_ID`, `JX_DISPLAY_NAME`
 
+`--launch-mode=REFLECT` runs the client in the same JVM via reflection (no child JVM).
 `HOME` must be set (matching Bolt's `setenv("HOME", user_home, true)`).
 Stdin is closed (matching Bolt's `close(STDIN_FILENO)`).
+Child process is detached via `setsid()` and GTK/D-Bus env vars are stripped
+to prevent the child from triggering D-Bus activation of the NexusPortal window.
 
 ### Data Storage
 
@@ -153,6 +164,7 @@ Stdin is closed (matching Bolt's `close(STDIN_FILENO)`).
 - `osrs/` — extracted OSRS official client (.app bundle)
 
 **Game data** (fallback java -jar only) lives in `~/.nexusportal/`:
+- `jre/` — auto-downloaded JRE 21 from Adoptium (if no system Java found)
 - `runelite.jar` — cached RuneLite launcher JAR
 - `runelite_asset_id.txt` — GitHub asset ID for update checking
 - `.runelite/` — RuneLite's own data (created by RuneLite when `user.home` points here)
@@ -241,13 +253,15 @@ humantime = "2"
 
 2. **`on_navigation` fragment handling** — Some WebView implementations may strip URL fragments before passing them to `on_navigation`. If step 2 consent redirect fails to capture the id_token, this could be the cause. Fallback logic exists but may need testing.
 
-3. **RuneLite.app not installed** — If the user doesn’t have the standalone RuneLite.app in `/Applications/`, we fall back to `java -jar`. This requires a compatible Java 11/17 on the system. We should consider prompting the user to install RuneLite from runelite.net rather than silently falling back.
+3. **RuneLite.app not installed** — If the user doesn't have the standalone RuneLite.app in `/Applications/`, we fall back to `java -jar`. If no system Java is found, we auto-download JRE 21 from Adoptium.
 
 ## Lessons Learned
 
-- **Java version matters critically for RuneLite.** LWJGL 3.3.2 native libs crash on Java 21+ with `dispatch.c LOAD_ERROR` assertion. RuneLite.app bundles JRE 17. Bolt also uses Java 17.
+- **Java 21 now works with RuneLite.** Bolt's Flatpak bundles OpenJDK 21, confirming the older LWJGL 3.3.2 incompatibility has been resolved. We auto-download JRE 21 when no system Java is available.
+- **Child process detachment is critical on Linux.** Without `setsid()` and stripping GTK/D-Bus env vars, RuneLite's process can trigger D-Bus activation of the NexusPortal GTK app, opening duplicate windows. Bolt handles this via `fork()` + `setsid()` in the SETUPCHILD macro.
+- **`--launch-mode=REFLECT`** tells RuneLite to load the client in the same JVM via reflection instead of spawning a child JVM. This simplifies process management and avoids a second process inheriting problematic environment.
 - **The official Jagex Launcher doesn't use `java -jar`.** It detects the standalone RuneLite.app in `/Applications/` and launches the native binary directly. Confirmed via Jagex Launcher logs at `~/Library/Application Support/Jagex Launcher/logs/`.
-- **Bolt's approach (`java -jar`) works on Linux** because Linux defaults to system Java 11/17. On macOS, users often have Java 21+ via Homebrew, which breaks LWJGL.
+- **Immutable Linux distros (Bazzite, SteamOS) don't have system Java.** Auto-downloading a portable JRE is essential for these platforms.
 
 ## Roadmap
 
