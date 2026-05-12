@@ -26,3 +26,6 @@ dirs = "6"
 log = "0.4"
 fern = "0.7"
 humantime = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

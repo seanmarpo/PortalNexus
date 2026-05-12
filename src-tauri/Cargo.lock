@@ -2185,6 +2185,7 @@ dependencies = [
  "dirs",
  "fern",
  "humantime",
+ "libc",
  "log",
  "rand",
  "reqwest 0.12.28",

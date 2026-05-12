@@ -336,18 +336,30 @@ fn launch_runelite_app(
 ) -> Result<String, String> {
     info!("Launching RuneLite.app binary: {}", runelite_bin.display());
 
-    let child = Command::new(runelite_bin)
+    let mut cmd = Command::new(runelite_bin);
+    cmd
         // Set JX environment variables for Jagex session auth
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
         .env("JX_DISPLAY_NAME", display_name)
         // Close stdin (matches Bolt's close(STDIN_FILENO))
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            error!("Failed to launch RuneLite.app: {e}");
-            format!("Failed to launch RuneLite.app: {e}")
-        })?;
+        .stdin(std::process::Stdio::null());
+
+    // Detach the child into its own session (matches Bolt's setsid())
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn().map_err(|e| {
+        error!("Failed to launch RuneLite.app: {e}");
+        format!("Failed to launch RuneLite.app: {e}")
+    })?;
 
     let pid = child.id();
     info!("RuneLite.app launched (pid {pid})");
@@ -372,13 +384,16 @@ async fn launch_runelite_jar(
 
     info!("Launching RuneLite JAR with java={java}, user.home={user_home}");
 
-    let child = Command::new(&java)
+    let mut cmd = Command::new(&java);
+    cmd
         // Java system property: redirect user.home so RuneLite stores data in our dir
         .arg(format!("-Duser.home={user_home}"))
         .arg("-jar")
         .arg(&jar)
-        // RuneLite-specific: -J passes the arg to the JVM that RuneLite itself spawns
-        .arg(format!("-J-Duser.home={user_home}"))
+        // Run the client in the same JVM via reflection instead of spawning
+        // a child JVM.  This avoids a second process that could inherit
+        // problematic env vars or trigger desktop activation issues.
+        .arg("--launch-mode=REFLECT")
         // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
         // also use our short, space-free path.  This matches Bolt's
         // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
@@ -390,12 +405,42 @@ async fn launch_runelite_jar(
         // Set the working directory to our data dir (matches Bolt's chdir behaviour)
         .current_dir(&data_dir)
         // Close stdin (matches Bolt's close(STDIN_FILENO))
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            error!("Failed to launch RuneLite: {e}");
-            format!("Failed to launch RuneLite: {e}. Is Java 17 installed?")
-        })?;
+        .stdin(std::process::Stdio::null());
+
+    // Strip GTK/GDK/D-Bus env vars so RuneLite doesn't inherit NexusPortal's
+    // desktop session identity.  Without this, the child process can trigger
+    // D-Bus activation of the GTK app, opening a duplicate NexusPortal window.
+    for var in [
+        "GDK_BACKEND",
+        "GTK_IM_MODULE",
+        "GIO_LAUNCHED_DESKTOP_FILE",
+        "GIO_LAUNCHED_DESKTOP_FILE_PID",
+        "DESKTOP_STARTUP_ID",
+        "XDG_ACTIVATION_TOKEN",
+    ] {
+        cmd.env_remove(var);
+    }
+
+    // On Unix, detach the child into its own session (setsid) so it is fully
+    // independent of NexusPortal's process group.  This matches Bolt's
+    // `setsid()` call in the SETUPCHILD macro.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe and has no failure mode
+        // that would leave the child in a broken state.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn().map_err(|e| {
+        error!("Failed to launch RuneLite: {e}");
+        format!("Failed to launch RuneLite: {e}. Is Java 17 installed?")
+    })?;
 
     let pid = child.id();
     info!("RuneLite launched via java -jar (pid {pid})");
