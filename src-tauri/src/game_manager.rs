@@ -553,6 +553,13 @@ async fn launch_runelite_jar(
         // Bolt passes this as `-J-Duser.home=X` which RuneLite strips the `-J`
         // prefix from and passes as `-Duser.home=X` to its child JVM.
         .arg(format!("-J-Duser.home={user_home}"))
+        // Run the client in the same JVM via reflection.  RuneLite's default
+        // AUTO mode tries FORK then JVM, but JVM mode explicitly crashes when
+        // the APPIMAGE env var is set (inherited from our AppImage packaging).
+        // REFLECT side-steps this entirely — no child process is spawned.
+        .arg("--launch-mode=REFLECT")
+        // Disable RuneLite telemetry
+        .arg("--disable-telemetry")
         // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
         // also use our data dir.  Matches Bolt's
         // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
