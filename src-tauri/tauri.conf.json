@@ -12,8 +12,8 @@
       {
         "title": "NexusPortal",
         "width": 880,
-        "height": 640,
-        "minHeight": 580
+        "height": 700,
+        "minHeight": 640
       }
     ],
     "security": {
