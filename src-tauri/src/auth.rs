@@ -2,7 +2,7 @@ use crate::jagex_env;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use log::{error, info};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -80,10 +80,10 @@ const PKCE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 /// Generate a random code_verifier string of `len` characters (default 43).
 pub fn generate_code_verifier() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..43)
         .map(|_| {
-            let idx = rng.gen_range(0..PKCE_CHARSET.len());
+            let idx = rng.random_range(0..PKCE_CHARSET.len());
             PKCE_CHARSET[idx] as char
         })
         .collect()
@@ -97,8 +97,8 @@ pub fn code_challenge(verifier: &str) -> String {
 
 /// Generate a short random state value.
 pub fn random_state() -> String {
-    let mut rng = rand::thread_rng();
-    let bytes: Vec<u8> = (0..16).map(|_| rng.gen()).collect();
+    let mut rng = rand::rng();
+    let bytes: Vec<u8> = (0..16).map(|_| rng.random()).collect();
     URL_SAFE_NO_PAD.encode(&bytes)
 }
 
