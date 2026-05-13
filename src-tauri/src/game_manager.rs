@@ -480,6 +480,8 @@ fn launch_runelite_app(
 
     let mut cmd = Command::new(runelite_bin);
     cmd
+        // Disable Runelite telemetry
+        .arg("--disable-telemetry")
         // Set JX environment variables for Jagex session auth
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
@@ -510,13 +512,16 @@ fn launch_runelite_app(
 
 /// **Strategy 2**: Download RuneLite.jar and launch via `java -jar`.
 ///
-/// Mirrors Bolt's approach:
-///   java -Duser.home={data_dir} -jar runelite.jar --launch-mode=REFLECT
+/// Mirrors Bolt's `LaunchRuneliteJar` in `window_launcher_posix.cxx`:
+///   java -Duser.home={data_dir} -jar runelite.jar -J-Duser.home={data_dir}
+///
+/// The `-J-Duser.home=X` arg is forwarded by RuneLite to the child JVM it
+/// spawns, ensuring the child also uses our data directory.
+///
+/// Also sets `HOME={data_dir}` (matching Bolt's `setenv("HOME", ..., true)`).
 ///
 /// If no system Java is found, automatically downloads a portable JRE 21
 /// from Eclipse Adoptium and caches it in `~/.nexusportal/jre/`.
-///
-/// Also sets `HOME={data_dir}` (matching Bolt's `setenv("HOME", ..., true)`).
 async fn launch_runelite_jar(
     session_id: &str,
     character_id: &str,
@@ -544,12 +549,12 @@ async fn launch_runelite_jar(
         .arg(format!("-Duser.home={user_home}"))
         .arg("-jar")
         .arg(&jar)
-        // Run the client in the same JVM via reflection instead of spawning
-        // a child JVM.  This avoids a second process that could inherit
-        // problematic env vars or trigger desktop activation issues.
-        .arg("--launch-mode=REFLECT")
+        // Forward user.home override to the child JVM that RuneLite spawns.
+        // Bolt passes this as `-J-Duser.home=X` which RuneLite strips the `-J`
+        // prefix from and passes as `-Duser.home=X` to its child JVM.
+        .arg(format!("-J-Duser.home={user_home}"))
         // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
-        // also use our short, space-free path.  This matches Bolt's
+        // also use our data dir.  Matches Bolt's
         // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
         .env("HOME", &user_home)
         // Set JX environment variables for Jagex session auth
@@ -560,20 +565,6 @@ async fn launch_runelite_jar(
         .current_dir(&data_dir)
         // Close stdin (matches Bolt's close(STDIN_FILENO))
         .stdin(std::process::Stdio::null());
-
-    // Strip GTK/GDK/D-Bus env vars so RuneLite doesn't inherit NexusPortal's
-    // desktop session identity.  Without this, the child process can trigger
-    // D-Bus activation of the GTK app, opening a duplicate NexusPortal window.
-    for var in [
-        "GDK_BACKEND",
-        "GTK_IM_MODULE",
-        "GIO_LAUNCHED_DESKTOP_FILE",
-        "GIO_LAUNCHED_DESKTOP_FILE_PID",
-        "DESKTOP_STARTUP_ID",
-        "XDG_ACTIVATION_TOKEN",
-    ] {
-        cmd.env_remove(var);
-    }
 
     // On Unix, detach the child into its own session (setsid) so it is fully
     // independent of NexusPortal's process group.  This matches Bolt's

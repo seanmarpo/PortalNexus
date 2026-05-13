@@ -66,6 +66,19 @@ async function init() {
 
   $playBtn.addEventListener("click", handleLaunch);
 
+  // --- Convert vertical scroll wheel to horizontal scroll in the news grid ---
+  // This lets users without a trackpad scroll through news cards with a regular mouse wheel.
+  $newsGrid.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.deltaY !== 0) {
+        e.preventDefault();
+        $newsGrid.scrollLeft += e.deltaY * 7;
+      }
+    },
+    { passive: false },
+  );
+
   // --- Listen for auth-success from Tauri backend ---
   await listen("auth-success", async () => {
     setStatus("Login successful!");
