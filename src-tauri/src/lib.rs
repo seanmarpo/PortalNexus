@@ -366,6 +366,70 @@ async fn get_config() -> Result<AppConfig, String> {
     config::load_config()
 }
 
+/// Open a URL in the user's default browser.
+///
+/// On Linux, `xdg-open` can fail on newer KDE/Qt6 desktops because the
+/// bundled `xdg-utils` calls `xdg-mime` which expects `qtpaths` (Qt5),
+/// but newer distros only ship `qtpaths6`.  We work around this by trying
+/// `gio open` first (modern freedesktop, no qtpaths dependency) and only
+/// falling back to `xdg-open` if `gio` isn't available.
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    // Only allow http/https URLs — reject file://, javascript:, data:, etc.
+    // to prevent shell command injection or local file access.
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => return Err(format!("Unsupported URL scheme: {scheme}")),
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        // Try gio first — it's part of glib2 and works on GNOME, KDE 5.69+,
+        // XFCE, and most modern desktops without the qtpaths issue.
+        if let Ok(mut child) = Command::new("gio")
+            .arg("open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            // Wait briefly to confirm it didn't immediately fail
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    // gio failed, fall through to xdg-open
+                }
+                _ => return Ok(()),
+            }
+        }
+
+        // Fall back to xdg-open
+        Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS: use the system `open` command
+        std::process::Command::new("open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+}
+
 /// Save the app configuration to disk.
 #[tauri::command]
 async fn save_config(config: AppConfig) -> Result<(), String> {
@@ -490,6 +554,7 @@ pub fn run() {
             fetch_psa,
             get_config,
             save_config,
+            open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NexusPortal");

@@ -496,7 +496,7 @@ function renderNewsItems(items) {
     card.addEventListener("click", () => {
       const url = card.dataset.url;
       if (url && url !== "#") {
-        window.__TAURI__.opener.openUrl(url);
+        invoke("open_url", { url });
       }
     });
   });
