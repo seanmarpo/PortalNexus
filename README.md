@@ -1,104 +1,64 @@
+<p align="center">
+  <img src="src/nexusportal-logo.png" alt="NexusPortal" width="128" />
+</p>
+
 # NexusPortal
 
-An open-source alternative launcher for Old School RuneScape, built with [Tauri](https://tauri.app/) (Rust + vanilla JS). macOS first, with cross-platform support planned.
+An open-source alternative launcher for Old School RuneScape (OSRS), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
 
-Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
+## Why NexusPortal?
+
+- **Lightweight.** Uses the native system WebView instead of bundling Chromium. ~10MB app vs ~150MB+ for CEF-based launchers.
+- **macOS support.** Bolt doesn't support macOS. NexusPortal does.
+- **Rust backend.** Tauri IPC instead of an internal HTTP API. No C++.
+- **Portable Java.** If no system Java is found, a JRE 21 is automatically downloaded from [Eclipse Adoptium](https://adoptium.net/). Works out of the box on immutable distros like Bazzite and SteamOS.
 
 ## Features
 
-- **Jagex Account Login** — OAuth2 PKCE authentication via Jagex's official auth flow
-- **Multi-Account Support** — Sign into multiple Jagex accounts, switch between them
-- **RuneLite** — Automatically downloads and launches the latest RuneLite
-- **Session Persistence** — Credentials are saved locally and restored on restart
-- **Lightweight** — No bundled Chromium; uses the native system WebView (~10MB vs ~150MB+)
+- Jagex Account login via OAuth2 PKCE (two-step flow handled automatically)
+- Multi-account support with character selection
+- Session persistence and automatic token refresh on startup
+- RuneLite download and launch (standalone .app on macOS, java -jar on Linux)
+- OSRS news feed with thumbnail cards (6-hour cache)
+- PSA banner for maintenance/downtime messages
+- Dark-themed UI
+- Configurable "close after launch" behavior
 
-## Screenshots
+## Supported Platforms
 
-_Coming soon_
+| Platform | Status | Build Output |
+|----------|--------|--------------|
+| macOS    | Supported | `.app` / `.dmg` |
+| Linux    | Supported | `.AppImage` |
+| Windows  | Not yet | Planned |
 
-## Getting Started
+## Download
 
-### Prerequisites
+Grab the latest release for your platform from the [releases page](https://github.com/seanmarpo/NexusPortal/releases).
 
-- [Rust](https://rustup.rs/) (stable)
-- [Node.js](https://nodejs.org/) (v18+)
-- [Java 17+](https://adoptium.net/) (required to run RuneLite)
+- **macOS** - download the `.dmg`
+- **Linux** - download the `.AppImage`
 
-### Development
+## Contributing
 
-```bash
-# Install JS dependencies
-npm install
-
-# Run in development mode (hot-reload)
-npm run tauri dev
-```
-
-### Building
-
-```bash
-# Build a release .app and .dmg
-npm run tauri build
-```
-
-The built app will be at `src-tauri/target/release/bundle/macos/NexusPortal.app`.
-
-## Project Structure
-
-```
-NexusPortal/
-├── src/                        # Frontend (vanilla JS)
-│   ├── index.html              # Main UI
-│   ├── main.js                 # App logic
-│   └── styles.css              # Dark theme styles
-├── src-tauri/                  # Rust backend
-│   ├── src/
-│   │   ├── lib.rs              # Tauri entry point & commands
-│   │   ├── auth.rs             # OAuth2 PKCE flow
-│   │   ├── credentials.rs      # Session persistence
-│   │   ├── config.rs           # App configuration
-│   │   ├── game_manager.rs     # Game download & launch
-│   │   └── jagex_env.rs        # Jagex API constants
-│   ├── Cargo.toml
-│   └── tauri.conf.json
-└── package.json
-```
-
-## Architecture
-
-```
-┌────────────────────────────────────────────────┐
-│              NexusPortal (Tauri v2)              │
-├──────────────────┬─────────────────────────────┤
-│   Frontend       │   Backend (Rust)            │
-│   (WebView)      │                             │
-│                  │   auth.rs ─── OAuth2 PKCE   │
-│   index.html     │   credentials.rs ─── Store  │
-│   main.js    ◄──►│   config.rs ─── Settings    │
-│   styles.css IPC │   game_manager.rs ─ Launch  │
-│                  │   jagex_env.rs ── Constants  │
-└──────────────────┴─────────────────────────────┘
-```
-
-## How It Works
-
-1. **Login**: Opens a WebView window to Jagex's OAuth2 page. After authentication, the redirect is intercepted and the auth code is exchanged for tokens entirely in Rust.
-
-2. **Session**: The tokens are used to obtain a game session ID and fetch the user's characters/accounts from Jagex's API.
-
-3. **Launch**: When you click "Play", the selected game client is downloaded (if needed) and launched with the appropriate Jagex session variables.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project structure, and release workflow.
 
 ## Roadmap
 
-- [x] Phase 1: Project scaffold + Jagex OAuth2 login + RuneLite/OSRS launching
-- [x] Phase 2: Token refresh on startup, update checking for game clients
-- [ ] Phase 3: RS3 support, HDOS support
-- [ ] Phase 4: Windows/Linux support, auto-updates
-- [ ] Phase 5: Plugin system (optional)
+- [x] Jagex OAuth2 login with PKCE
+- [x] Multi-account support and session persistence
+- [x] RuneLite download and launch (macOS + Linux)
+- [x] Token refresh on startup
+- [x] OSRS news feed and PSA banner
+- [x] GitHub Actions CI with automated releases
+- [ ] Windows support
+- [ ] RS3 / HDOS support
+- [ ] Flatpak packaging
+- [ ] Auto-updates for the launcher itself
 
 ## Disclaimer
 
-NexusPortal is an unofficial third-party project and is not affiliated with Jagex or any of the games it interacts with. It does NOT modify or automate gameplay — it simply downloads and runs unmodified game clients.
+NexusPortal is an unofficial third-party project. It is not affiliated with Jagex or any of the games it interacts with. It does not modify or automate gameplay. It downloads and runs unmodified game clients.
 
 ## License
 

@@ -1,0 +1,117 @@
+# Contributing to NexusPortal
+
+## Prerequisites
+
+- [Rust](https://rustup.rs/) (stable)
+- [Node.js](https://nodejs.org/) (LTS, managed via `.nvmrc`)
+- [Java 11+](https://adoptium.net/) (for RuneLite; auto-downloaded if not found)
+
+## Development
+
+```bash
+# Use the correct Node version
+nvm use
+
+# Install JS dependencies
+npm install
+
+# Run in development mode
+npm run tauri dev
+
+# Check Rust compilation only
+cd src-tauri && cargo check
+```
+
+## Building
+
+```bash
+npm run tauri build
+```
+
+Build outputs:
+- macOS: `src-tauri/target/release/bundle/macos/NexusPortal.app`
+- macOS DMG: `src-tauri/target/release/bundle/dmg/NexusPortal_<version>_aarch64.dmg`
+- Linux: `src-tauri/target/release/bundle/appimage/NexusPortal_<version>_amd64.AppImage`
+
+## Project Structure
+
+```
+NexusPortal/
+├── src/                          # Frontend (vanilla JS, no framework)
+│   ├── index.html                # Main UI layout
+│   ├── main.js                   # App logic, state, rendering, IPC calls
+│   └── styles.css                # Dark theme styles
+├── src-tauri/                    # Rust backend (Tauri v2)
+│   ├── src/
+│   │   ├── lib.rs                # Tauri setup, state management, IPC commands
+│   │   ├── auth.rs               # OAuth2 PKCE, token exchange, session management
+│   │   ├── credentials.rs        # Session persistence (JSON)
+│   │   ├── config.rs             # App configuration persistence
+│   │   ├── game_manager.rs       # Java discovery, RuneLite download and launch
+│   │   ├── jagex_env.rs          # Jagex API URL constants
+│   │   └── logging.rs            # Dual-output logging (stderr + file) with rotation
+│   ├── capabilities/default.json # Tauri permissions
+│   ├── Cargo.toml
+│   └── tauri.conf.json
+├── scripts/                      # Development and release scripts
+│   ├── bump-version.sh           # Bump version across all manifest files
+│   ├── update-deps.sh            # Update dependencies within safe semver ranges
+│   └── release.sh                # Bump version, commit, tag, and push
+├── .github/workflows/build.yml   # CI: builds on tagged releases, publishes to GitHub Releases
+├── .nvmrc                        # Node.js version (LTS)
+└── package.json
+```
+
+## Scripts
+
+### `./scripts/update-deps.sh`
+
+Updates all Cargo and npm dependencies within their existing semver-compatible ranges. Does not modify `Cargo.toml` or `package.json`, only the lockfiles. If breaking upgrades are available, an info message is printed.
+
+```bash
+./scripts/update-deps.sh            # update everything
+./scripts/update-deps.sh --cargo    # Cargo only
+./scripts/update-deps.sh --npm      # npm only
+```
+
+### `./scripts/bump-version.sh`
+
+Bumps the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` simultaneously.
+
+```bash
+./scripts/bump-version.sh patch     # 0.1.0 -> 0.1.1
+./scripts/bump-version.sh minor     # 0.1.0 -> 0.2.0
+./scripts/bump-version.sh major     # 0.1.0 -> 1.0.0
+./scripts/bump-version.sh 2.0.0     # set an explicit version
+```
+
+### `./scripts/release.sh`
+
+Bumps the version, runs `cargo check`, commits, tags with `v<version>`, and pushes. The tag push triggers CI to build and publish a GitHub Release.
+
+```bash
+./scripts/release.sh patch
+```
+
+## CI / Releases
+
+The GitHub Actions workflow (`.github/workflows/build.yml`) runs when a version tag matching `v*` is pushed. It:
+
+1. Builds the Linux AppImage on `ubuntu-24.04`
+2. Builds the macOS DMG on `macos-latest` (with ad-hoc code signing)
+3. Creates a GitHub Release with auto-generated release notes and attaches both artifacts
+
+Typical release flow:
+
+```bash
+./scripts/release.sh patch
+# CI picks up the v* tag automatically
+```
+
+## How It Works
+
+**Login.** Opens a WebView to Jagex's OAuth2 page. After the user authenticates, the redirect is intercepted and the auth code is exchanged for tokens in Rust. A second consent step obtains the game-session token. All of this happens automatically.
+
+**Session management.** Tokens are persisted locally and refreshed on startup if they're close to expiry. Multiple Jagex accounts can be signed in at once.
+
+**Game launch.** When you click Play, RuneLite is downloaded (if needed) and launched with the selected account's session credentials. On macOS, the standalone RuneLite.app is preferred if installed. On Linux (or as a fallback), `java -jar runelite.jar` is used. If no system Java is found, a portable JRE 21 is downloaded automatically from Adoptium (~45 MB, one-time).
