@@ -68,17 +68,8 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS DMG (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - arch: aarch64
-            runner: macos-latest
-            rust-target: aarch64-apple-darwin
-          - arch: x86_64
-            runner: macos-13
-            rust-target: x86_64-apple-darwin
+    name: Build macOS DMG
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -96,9 +87,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: macos-${{ matrix.arch }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: macos-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: |
-            macos-${{ matrix.arch }}-cargo-
+            macos-cargo-
 
       - name: Setup Node.js (from .nvmrc)
         uses: actions/setup-node@v6
@@ -132,7 +123,7 @@ jobs:
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: PortalNexus-macos-dmg-${{ matrix.arch }}
+          name: PortalNexus-macos-dmg
           path: src-tauri/target/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
@@ -204,7 +195,6 @@ jobs:
           prerelease: false
           files: |
             PortalNexus-linux-appimage/*
-            PortalNexus-macos-dmg-aarch64/*
-            PortalNexus-macos-dmg-x86_64/*
+            PortalNexus-macos-dmg/*
             PortalNexus-windows-nsis-x86_64/*
             PortalNexus-windows-nsis-aarch64/*
