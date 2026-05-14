@@ -68,8 +68,17 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS DMG
-    runs-on: macos-latest
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-latest
+            rust-target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-13
+            rust-target: x86_64-apple-darwin
 
     steps:
       - name: Checkout repository
@@ -87,9 +96,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: macos-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: macos-${{ matrix.arch }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: |
-            macos-cargo-
+            macos-${{ matrix.arch }}-cargo-
 
       - name: Setup Node.js (from .nvmrc)
         uses: actions/setup-node@v6
@@ -123,13 +132,65 @@ jobs:
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: PortalNexus-macos-dmg
+          name: PortalNexus-macos-dmg-${{ matrix.arch }}
           path: src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Installer (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            rust-target: x86_64-pc-windows-msvc
+          - arch: aarch64
+            rust-target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: windows-${{ matrix.arch }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-${{ matrix.arch }}-cargo-
+
+      - name: Setup Node.js (from .nvmrc)
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build Tauri app
+        run: npm run tauri build -- --target ${{ matrix.rust-target }}
+
+      - name: Upload Windows NSIS installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: PortalNexus-windows-nsis-${{ matrix.arch }}
+          path: src-tauri/target/${{ matrix.rust-target }}/release/bundle/nsis/*.exe
           if-no-files-found: error
 
   release:
     name: Create GitHub Release
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -143,4 +204,7 @@ jobs:
           prerelease: false
           files: |
             PortalNexus-linux-appimage/*
-            PortalNexus-macos-dmg/*
+            PortalNexus-macos-dmg-aarch64/*
+            PortalNexus-macos-dmg-x86_64/*
+            PortalNexus-windows-nsis-x86_64/*
+            PortalNexus-windows-nsis-aarch64/*

@@ -428,9 +428,8 @@ async fn open_url(url: String) -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS: use the system `open` command
         std::process::Command::new("open")
             .arg(&url)
             .stdin(std::process::Stdio::null())
@@ -438,8 +437,26 @@ async fn open_url(url: String) -> Result<(), String> {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
-        Ok(())
+        return Ok(());
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Use cmd /c start "" "<url>" — the empty "" is needed as a title
+        // argument because `start` treats the first quoted string as a title.
+        std::process::Command::new("cmd")
+            .args(["/c", "start", ""])
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    Err("URL opening not supported on this platform".to_string())
 }
 
 /// Save the app configuration to disk.

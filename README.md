@@ -41,7 +41,7 @@ PortalNexus is built with user privacy as a core principle:
 |----------|--------|--------------|
 | macOS    | Supported | `.dmg` |
 | Linux    | Supported | `.AppImage` |
-| Windows  | Not yet | Planned |
+| Windows  | Supported | `.exe` (NSIS installer) |
 
 ## Download
 
@@ -49,6 +49,7 @@ Grab the latest release for your platform from the [releases page](https://githu
 
 - **macOS** - download the `.dmg`
 - **Linux** - download the `.AppImage`
+- **Windows** - download the `.exe` installer
 
 ## Contributing
 
@@ -64,7 +65,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project 
 - [x] GitHub Actions CI with automated releases
 - [x] SHA-256 integrity verification for downloaded files
 - [x] JRE update support
-- [ ] Windows support
+- [x] Windows support
 - [ ] RS3 / HDOS support
 - [ ] Flatpak packaging
 - [ ] Auto-updates for the launcher itself

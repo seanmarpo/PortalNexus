@@ -35,6 +35,11 @@
         "bundleMediaFramework": true,
         "files": {}
       }
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
     }
   }
 }

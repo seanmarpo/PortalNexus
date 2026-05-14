@@ -8,6 +8,7 @@ const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
 /// Returns the logs directory.
 /// On macOS: `~/Library/Application Support/com.portalnexus.app/logs/`
 /// On Linux: `~/.local/share/com.portalnexus.app/logs/`
+/// On Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\logs\`
 fn logs_dir() -> Result<PathBuf, String> {
     let base = dirs::data_dir().ok_or("Could not determine data directory")?;
     let dir = base.join("com.portalnexus.app").join("logs");

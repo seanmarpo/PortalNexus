@@ -32,6 +32,7 @@ Build outputs:
 - macOS: `src-tauri/target/release/bundle/macos/PortalNexus.app`
 - macOS DMG: `src-tauri/target/release/bundle/dmg/PortalNexus_<version>_aarch64.dmg`
 - Linux: `src-tauri/target/release/bundle/appimage/PortalNexus_<version>_amd64.AppImage`
+- Windows: `src-tauri/target/release/bundle/nsis/PortalNexus_<version>_x64-setup.exe`
 
 ## Project Structure
 

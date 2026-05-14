@@ -6,6 +6,7 @@ use std::path::PathBuf;
 /// Returns the application data directory.
 /// On macOS: `~/Library/Application Support/com.portalnexus.app/`
 /// On Linux: `~/.local/share/com.portalnexus.app/`
+/// On Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\`
 fn data_dir() -> Result<PathBuf, String> {
     let base = dirs::data_dir().ok_or("Could not determine data directory")?;
     let dir = base.join("com.portalnexus.app");

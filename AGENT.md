@@ -99,22 +99,22 @@ RuneLite supports Java 11, 17, and 21. Bolt's Flatpak bundles OpenJDK 21, confir
 The `find_compatible_java()` function searches in priority order:
 
 0. Previously auto-downloaded JRE in `~/.portalnexus/jre/`
-1. JRE bundled with RuneLite.app (macOS only)
-2–3. Platform-specific versioned JVM paths:
-   - macOS: `/usr/libexec/java_home -v {17,11}`
+1–2. Platform-specific versioned JVM paths:
+   - macOS: `/usr/libexec/java_home -v {21,17,11}`
    - Linux: `/usr/lib/jvm/java-{21,17,11}-openjdk*/bin/java`
-4. `JAVA_HOME/bin/java` (user override)
-5. Platform-specific system defaults:
+   - Windows: `C:\Program Files\Eclipse Adoptium\jre-{21,17,11}*\bin\javaw.exe`, `C:\Program Files\Java\...`
+3. `JAVA_HOME/bin/java` (or `javaw.exe` on Windows)
+4. Platform-specific system defaults:
    - macOS: `/usr/libexec/java_home`
    - Linux: `/usr/lib/jvm/default{,-java}/bin/java`
-6. Well-known paths (macOS: Homebrew, Linux: Snap + `/usr/bin`)
-7. `java` in `PATH`
+5. Well-known paths (macOS: Homebrew, Linux: Snap + `/usr/bin`)
+6. `java` in `PATH` (`which` on Unix, `where.exe javaw.exe` on Windows)
 
-If no Java is found, `download_jre()` automatically downloads a portable JRE 21 from Eclipse Adoptium (Temurin) to `~/.portalnexus/jre/`. This is a ~45 MB one-time download, cached for subsequent launches. Essential for immutable distros (Bazzite, SteamOS) where system Java is unavailable.
+If no Java is found, `download_jre()` automatically downloads a portable JRE 21 from Eclipse Adoptium (Temurin) to `~/.portalnexus/jre/`. This is a ~45 MB one-time download, cached for subsequent launches. On Windows, the download is a `.zip` extracted via the built-in `tar.exe`; on Unix, it's a `.tar.gz`. Essential for immutable distros (Bazzite, SteamOS) and Windows machines without a system Java.
 
 ### RuneLite Launch Strategies
 
-**Strategy 1 — Standalone RuneLite.app** (macOS only, preferred):
+**Strategy 1a — Standalone RuneLite.app** (macOS only, preferred):
 
 - Requires `/Applications/RuneLite.app`. Launches the native binary directly: `/Applications/RuneLite.app/Contents/MacOS/RuneLite`.
 - The `.app` is a native Mach-O binary that bundles JRE 17 and uses `-Drunelite.launcher.nojvm=true` (client runs in-process, no child JVM).
@@ -122,21 +122,33 @@ If no Java is found, `download_jre()` automatically downloads a portable JRE 21 
 - Child process is detached via `setsid()`.
 - This matches the official Jagex Launcher behavior (confirmed via its logs).
 
-**Strategy 2 — `java -jar runelite.jar`** (fallback on macOS, primary on Linux):
+**Strategy 1b — Installed RuneLite.exe** (Windows only, preferred):
+
+- Checks for `%LOCALAPPDATA%\RuneLite\RuneLite.exe`.
+- Launches directly with `JX_*` env vars and `--disable-telemetry`.
+- Child process is detached via `CREATE_NEW_PROCESS_GROUP`.
+
+**Strategy 2 — `java -jar runelite.jar`** (fallback on all platforms):
 
 ```
 {java_binary} -Duser.home={game_data_dir} -jar {runelite.jar} --launch-mode=REFLECT
 ```
 
-- Environment: `HOME={game_data_dir}`, `JX_SESSION_ID`, `JX_CHARACTER_ID`, `JX_DISPLAY_NAME`.
+- Environment: `HOME={game_data_dir}` (Unix only), `JX_SESSION_ID`, `JX_CHARACTER_ID`, `JX_DISPLAY_NAME`.
 - `--launch-mode=REFLECT` runs the client in the same JVM via reflection (no child JVM).
-- `HOME` must be set (matching Bolt's `setenv("HOME", user_home, true)`).
+- `HOME` is set on Unix (matching Bolt's `setenv("HOME", user_home, true)`).
 - Stdin is closed (matching Bolt's `close(STDIN_FILENO)`).
-- Child process is detached via `setsid()` and GTK/D-Bus env vars are stripped to prevent the child from triggering D-Bus activation of the PortalNexus window.
+- Child process is detached via `setsid()` on Unix, `CREATE_NEW_PROCESS_GROUP` on Windows.
+- On Linux, GTK/D-Bus env vars are stripped to prevent the child from triggering D-Bus activation of the PortalNexus window.
 
 ### Data Storage
 
-**Launcher data** — `~/Library/Application Support/com.portalnexus.app/` (macOS):
+**Launcher data** — platform-specific app data directory:
+- macOS: `~/Library/Application Support/com.portalnexus.app/`
+- Linux: `~/.local/share/com.portalnexus.app/`
+- Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\`
+
+Contents:
 
 - `credentials.json` — persisted sessions (tokens, user, accounts)
 - `config.json` — app settings
@@ -219,7 +231,7 @@ humantime = "2"
 
 2. **`on_navigation` fragment handling** — Some WebView implementations may strip URL fragments before passing them to `on_navigation`. If step 2 consent redirect fails to capture the `id_token`, this could be the cause. Fallback logic exists but may need additional testing.
 
-3. **RuneLite.app not installed** — If the standalone RuneLite.app is not in `/Applications/`, the launcher falls back to `java -jar`. If no system Java is found, JRE 21 is auto-downloaded from Adoptium.
+3. **RuneLite not installed** — If the standalone RuneLite.app (macOS) or RuneLite.exe (Windows) is not found, the launcher falls back to `java -jar`. If no system Java is found, JRE 21 is auto-downloaded from Adoptium.
 
 ## Reference: Bolt Source Code
 
@@ -236,13 +248,14 @@ Key source files referenced during implementation:
 - `app/src/lib/State/Bolt.ts` — environment config
 - `src/browser/app.cxx` — base64-encoded Jagex API URLs (the `Execute` function)
 - `src/browser/window_launcher.cxx` — internal API routing, URL building
-- `src/browser/window_launcher_posix.cxx` — game launching (fork+exec), Java discovery
+- `src/browser/window_launcher_posix.cxx` — game launching (fork+exec), Java discovery (Unix)
+- `src/browser/window_launcher_win.cxx` — game launching (CreateProcess), Java discovery (Windows)
 - `app/README.md` — documents the internal API between frontend and backend
 
 ## Lessons Learned
 
 - **Java 21 works with RuneLite.** Bolt's Flatpak bundles OpenJDK 21, confirming the older LWJGL 3.3.2 incompatibility has been resolved. JRE 21 is auto-downloaded when no system Java is available.
-- **Child process detachment is critical on Linux.** Without `setsid()` and stripping GTK/D-Bus env vars, RuneLite's process can trigger D-Bus activation of the PortalNexus GTK app, opening duplicate windows. Bolt handles this via `fork()` + `setsid()` in the `SETUPCHILD` macro.
+- **Child process detachment is critical.** On Linux, without `setsid()` and stripping GTK/D-Bus env vars, RuneLite's process can trigger D-Bus activation of the PortalNexus GTK app, opening duplicate windows. On Windows, `CREATE_NEW_PROCESS_GROUP` is used for process independence. Bolt handles this via `fork()` + `setsid()` in the SETUPCHILD macro (Unix) and `CreateProcessW` flags (Windows).
 - **`--launch-mode=REFLECT`** tells RuneLite to load the client in the same JVM via reflection instead of spawning a child JVM. This simplifies process management and avoids a second process inheriting problematic environment variables.
-- **The official Jagex Launcher does not use `java -jar`.** It detects the standalone RuneLite.app in `/Applications/` and launches the native binary directly. Confirmed via Jagex Launcher logs at `~/Library/Application Support/Jagex Launcher/logs/`.
-- **Immutable Linux distros (Bazzite, SteamOS) lack system Java.** Auto-downloading a portable JRE is essential for these platforms.
+- **The official Jagex Launcher does not use `java -jar`.** On macOS, it detects the standalone RuneLite.app in `/Applications/` and launches the native binary directly. On Windows, it launches RuneLite.exe from `%LOCALAPPDATA%`. Confirmed via Jagex Launcher logs.
+- **Windows uses `javaw.exe` instead of `java`.** The `javaw.exe` binary doesn't open a console window, matching Bolt's behavior.

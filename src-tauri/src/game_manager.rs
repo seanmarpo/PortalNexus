@@ -90,6 +90,16 @@ fn extract_jre_version(jre_dir: &PathBuf) -> Option<String> {
 // Java discovery
 // ---------------------------------------------------------------------------
 
+/// Returns the platform-specific Java binary filename.
+/// On Windows we use `javaw.exe` (no console window); on Unix, `java`.
+fn java_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "javaw.exe"
+    } else {
+        "java"
+    }
+}
+
 /// Find a compatible Java binary for RuneLite.
 ///
 /// RuneLite supports Java 11, 17, and 21.  We prefer newer versions.
@@ -108,9 +118,11 @@ fn extract_jre_version(jre_dir: &PathBuf) -> Option<String> {
 ///
 /// Returns `Err` if no Java is found anywhere (caller should auto-download).
 fn find_compatible_java() -> Result<String, String> {
+    let java_bin_name = java_binary_name();
+
     // 0-pre. Verify integrity of cached JRE before using it
     if let Ok(data_dir) = game_data_dir() {
-        let cached_java_check = data_dir.join("jre").join("bin").join("java");
+        let cached_java_check = data_dir.join("jre").join("bin").join(java_bin_name);
         let hash_path = data_dir.join("jre").join("java.sha256");
         if cached_java_check.exists() && hash_path.exists() {
             match verify_file_hash(&cached_java_check, &hash_path) {
@@ -126,7 +138,7 @@ fn find_compatible_java() -> Result<String, String> {
 
     // 0. Check for previously auto-downloaded JRE
     if let Ok(data_dir) = game_data_dir() {
-        let cached_java = data_dir.join("jre").join("bin").join("java");
+        let cached_java = data_dir.join("jre").join("bin").join(java_bin_name);
         if cached_java.exists() {
             info!("Using cached JRE: {}", cached_java.display());
             return Ok(cached_java.to_string_lossy().into_owned());
@@ -180,14 +192,47 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
+    // 1–2. Windows: check well-known Java installation directories
+    #[cfg(target_os = "windows")]
+    {
+        let program_files_dirs = [
+            "C:\\Program Files\\Eclipse Adoptium",
+            "C:\\Program Files\\Java",
+            "C:\\Program Files (x86)\\Java",
+        ];
+        for version_prefix in &["jre-21", "jdk-21", "jre-17", "jdk-17", "jre-11", "jdk-11"] {
+            for base in &program_files_dirs {
+                let base_path = PathBuf::from(base);
+                if !base_path.exists() {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&base_path) {
+                    let mut matches: Vec<_> = entries
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(version_prefix))
+                        .collect();
+                    // Sort descending so we get the newest patch version first
+                    matches.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+                    for entry in matches {
+                        let candidate = entry.path().join("bin").join(java_bin_name);
+                        if candidate.exists() {
+                            info!("Found Java at: {}", candidate.display());
+                            return Ok(candidate.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 3. JAVA_HOME (user override)
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(&java_home).join("bin").join("java");
+        let candidate = PathBuf::from(&java_home).join("bin").join(java_bin_name);
         if candidate.exists() {
             info!("Using JAVA_HOME: {}", candidate.display());
             return Ok(candidate.to_string_lossy().into_owned());
         }
-        warn!("JAVA_HOME is set ({java_home}) but bin/java not found there");
+        warn!("JAVA_HOME is set ({java_home}) but bin/{java_bin_name} not found there");
     }
 
     // 4. macOS: system default
@@ -239,8 +284,8 @@ fn find_compatible_java() -> Result<String, String> {
     // 5. Well-known paths (Snap, system binary)
     #[cfg(target_os = "linux")]
     let well_known: &[&str] = &["/snap/openjdk/current/jdk/bin/java", "/usr/bin/java"];
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let well_known: &[&str] = &["/usr/bin/java"];
+    #[cfg(target_os = "windows")]
+    let well_known: &[&str] = &[];
     for path in well_known {
         let p = PathBuf::from(path);
         if p.exists() {
@@ -254,13 +299,33 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 6. Check if `java` exists in PATH
-    if let Ok(output) = Command::new("which").arg("java").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                info!("Found java in PATH: {path}");
-                return Ok(path);
+    // 6. Check if java exists in PATH
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(output) = Command::new("which").arg("java").output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    info!("Found java in PATH: {path}");
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(output) = Command::new("where.exe").arg("javaw.exe").output() {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !path.is_empty() {
+                    info!("Found javaw.exe via where.exe: {path}");
+                    return Ok(path);
+                }
             }
         }
     }
@@ -273,11 +338,11 @@ fn find_compatible_java() -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 /// Download a portable JRE 21 from Eclipse Adoptium (Temurin) and cache it
-/// in `~/.portalnexus/jre/`.  Returns the path to `jre/bin/java`.
+/// in `~/.portalnexus/jre/`.  Returns the path to the java binary.
 async fn download_jre() -> Result<String, String> {
     let data_dir = game_data_dir()?;
     let jre_dir = data_dir.join("jre");
-    let java_bin = jre_dir.join("bin").join("java");
+    let java_bin = jre_dir.join("bin").join(java_binary_name());
 
     // Already downloaded?
     if java_bin.exists() {
@@ -312,7 +377,13 @@ async fn download_jre() -> Result<String, String> {
         ));
     }
 
-    let tarball_path = data_dir.join("jre-download.tar.gz");
+    // On Windows, Adoptium serves .zip; on Unix, .tar.gz
+    // Windows 10+ has built-in tar.exe that handles both formats
+    #[cfg(target_os = "windows")]
+    let archive_path = data_dir.join("jre-download.zip");
+    #[cfg(not(target_os = "windows"))]
+    let archive_path = data_dir.join("jre-download.tar.gz");
+
     let bytes = response
         .bytes()
         .await
@@ -323,10 +394,10 @@ async fn download_jre() -> Result<String, String> {
         bytes.len() / (1024 * 1024)
     );
 
-    fs::write(&tarball_path, &bytes).map_err(|e| format!("Failed to write JRE tarball: {e}"))?;
+    fs::write(&archive_path, &bytes).map_err(|e| format!("Failed to write JRE archive: {e}"))?;
 
     // Extract to a temp directory first, then move into place.
-    // Adoptium tarballs contain a top-level directory like `jdk-21.0.3+9-jre/`.
+    // Adoptium archives contain a top-level directory like `jdk-21.0.3+9-jre/`.
     let extract_tmp = data_dir.join("jre-extract-tmp");
     if extract_tmp.exists() {
         let _ = fs::remove_dir_all(&extract_tmp);
@@ -334,9 +405,19 @@ async fn download_jre() -> Result<String, String> {
     fs::create_dir_all(&extract_tmp)
         .map_err(|e| format!("Failed to create temp extract dir: {e}"))?;
 
+    #[cfg(target_os = "windows")]
+    let status = Command::new("tar")
+        .args(["xf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&extract_tmp)
+        .status()
+        .map_err(|e| format!("Failed to run tar: {e}"))?;
+
+    #[cfg(not(target_os = "windows"))]
     let status = Command::new("tar")
         .args(["xzf"])
-        .arg(&tarball_path)
+        .arg(&archive_path)
         .arg("-C")
         .arg(&extract_tmp)
         .status()
@@ -362,11 +443,12 @@ async fn download_jre() -> Result<String, String> {
 
     // Clean up
     let _ = fs::remove_dir_all(&extract_tmp);
-    let _ = fs::remove_file(&tarball_path);
+    let _ = fs::remove_file(&archive_path);
 
     if !java_bin.exists() {
         return Err(format!(
-            "JRE extracted but bin/java not found at {}",
+            "JRE extracted but {} not found at {}",
+            java_binary_name(),
             java_bin.display()
         ));
     }
@@ -394,6 +476,8 @@ fn platform_for_adoptium() -> Result<(&'static str, &'static str), String> {
         "linux"
     } else if cfg!(target_os = "macos") {
         "mac"
+    } else if cfg!(target_os = "windows") {
+        "windows"
     } else {
         return Err("Unsupported OS for JRE auto-download".to_string());
     };
@@ -510,6 +594,14 @@ pub async fn update_jre() -> Result<String, String> {
 #[cfg(target_os = "macos")]
 const RUNELITE_APP_PATH: &str = "/Applications/RuneLite.app";
 
+/// Well-known location for the installed RuneLite on Windows.
+#[cfg(target_os = "windows")]
+fn runelite_exe_path() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("RuneLite").join("RuneLite.exe"))
+}
+
 /// Path where we cache the RuneLite jar (fallback path only).
 fn runelite_jar_path() -> Result<PathBuf, String> {
     Ok(game_data_dir()?.join("runelite.jar"))
@@ -619,21 +711,25 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 
 /// Launch RuneLite with Jagex session credentials.
 ///
-/// **Strategy 1 — Standalone RuneLite.app** (macOS only, preferred, matches Jagex Launcher):
+/// **Strategy 1a — Standalone RuneLite.app** (macOS only, preferred, matches Jagex Launcher):
 ///   If `/Applications/RuneLite.app` exists, launch its native binary directly.
 ///   The .app bundles its own JRE 17 and handles everything — no Java discovery
 ///   or user.home overrides needed.
 ///
-/// **Strategy 2 — `java -jar runelite.jar`** (fallback, only strategy on Linux):
+/// **Strategy 1b — Installed RuneLite.exe** (Windows only):
+///   If `%LOCALAPPDATA%\RuneLite\RuneLite.exe` exists, launch it directly.
+///   Like the macOS .app strategy, only JX_* env vars are set.
+///
+/// **Strategy 2 — `java -jar runelite.jar`** (fallback on all platforms):
 ///   Download the RuneLite launcher JAR from GitHub and run it with a compatible
-///   Java (preferring 17, then 11).  Overrides `user.home` and `HOME` to isolate
-///   RuneLite data in `~/.portalnexus/`.  This matches Bolt's behaviour on Linux.
+///   Java.  Overrides `user.home` and `HOME` to isolate RuneLite data in
+///   `~/.portalnexus/`.  This matches Bolt's behaviour on Linux.
 pub async fn launch_runelite(
     session_id: &str,
     character_id: &str,
     display_name: &str,
 ) -> Result<String, String> {
-    // Strategy 1: Standalone RuneLite.app (macOS only, matches official Jagex Launcher)
+    // Strategy 1a: Standalone RuneLite.app (macOS only, matches official Jagex Launcher)
     #[cfg(target_os = "macos")]
     {
         let runelite_bin = PathBuf::from(RUNELITE_APP_PATH).join("Contents/MacOS/RuneLite");
@@ -646,7 +742,22 @@ pub async fn launch_runelite(
         info!("RuneLite.app not found at {RUNELITE_APP_PATH} — falling back to java -jar");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    // Strategy 1b: Installed RuneLite.exe (Windows only)
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(exe_path) = runelite_exe_path() {
+            if exe_path.exists() {
+                info!("Found installed RuneLite.exe — launching directly");
+                return launch_runelite_exe(&exe_path, session_id, character_id, display_name);
+            }
+            info!(
+                "RuneLite.exe not found at {} — falling back to java -jar",
+                exe_path.display()
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     info!("Using java -jar strategy (no RuneLite.app on this platform)");
 
     // Strategy 2: java -jar fallback
@@ -706,6 +817,44 @@ fn launch_runelite_app(
     Ok(format!("RuneLite launched via RuneLite.app (pid {pid})"))
 }
 
+/// **Strategy 1b (Windows)**: Launch the installed RuneLite.exe.
+///
+/// RuneLite installs to `%LOCALAPPDATA%\RuneLite\RuneLite.exe`.
+/// Like the macOS .app strategy, we launch the binary directly and
+/// only pass JX_* env vars for session auth.
+#[cfg(target_os = "windows")]
+fn launch_runelite_exe(
+    runelite_exe: &PathBuf,
+    session_id: &str,
+    character_id: &str,
+    display_name: &str,
+) -> Result<String, String> {
+    info!("Launching RuneLite.exe: {}", runelite_exe.display());
+
+    let mut cmd = Command::new(runelite_exe);
+    cmd.arg("--disable-telemetry")
+        .env("JX_SESSION_ID", session_id)
+        .env("JX_CHARACTER_ID", character_id)
+        .env("JX_DISPLAY_NAME", display_name)
+        .stdin(std::process::Stdio::null());
+
+    // Create the child in a new process group so it's independent of PortalNexus.
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = cmd.spawn().map_err(|e| {
+        error!("Failed to launch RuneLite.exe: {e}");
+        format!("Failed to launch RuneLite.exe: {e}")
+    })?;
+
+    let pid = child.id();
+    info!("RuneLite.exe launched (pid {pid})");
+    Ok(format!("RuneLite launched via RuneLite.exe (pid {pid})"))
+}
+
 /// **Strategy 2**: Download RuneLite.jar and launch via `java -jar`.
 ///
 /// Mirrors Bolt's `LaunchRuneliteJar` in `window_launcher_posix.cxx`:
@@ -756,10 +905,6 @@ async fn launch_runelite_jar(
         .arg("--launch-mode=REFLECT")
         // Disable RuneLite telemetry
         .arg("--disable-telemetry")
-        // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
-        // also use our data dir.  Matches Bolt's
-        // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
-        .env("HOME", &user_home)
         // Set JX environment variables for Jagex session auth
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
@@ -768,6 +913,13 @@ async fn launch_runelite_jar(
         .current_dir(&data_dir)
         // Close stdin (matches Bolt's close(STDIN_FILENO))
         .stdin(std::process::Stdio::null());
+
+    // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
+    // also use our data dir.  Matches Bolt's
+    // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
+    // On Windows, Bolt does NOT override HOME or USERPROFILE — only JX_* vars.
+    #[cfg(not(target_os = "windows"))]
+    cmd.env("HOME", &user_home);
 
     // On Unix, detach the child into its own session (setsid) so it is fully
     // independent of PortalNexus's process group.  This matches Bolt's
@@ -785,9 +937,17 @@ async fn launch_runelite_jar(
         }
     }
 
+    // On Windows, create the child in a new process group.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
     let child = cmd.spawn().map_err(|e| {
         error!("Failed to launch RuneLite: {e}");
-        format!("Failed to launch RuneLite: {e}. Is Java 17 installed?")
+        format!("Failed to launch RuneLite: {e}. Is Java installed?")
     })?;
 
     let pid = child.id();
