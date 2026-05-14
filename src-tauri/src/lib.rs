@@ -442,6 +442,8 @@ async fn open_url(url: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         // Use cmd /c start "" "<url>" — the empty "" is needed as a title
         // argument because `start` treats the first quoted string as a title.
         std::process::Command::new("cmd")
@@ -450,6 +452,7 @@ async fn open_url(url: String) -> Result<(), String> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to open URL: {e}"))?;
         return Ok(());
