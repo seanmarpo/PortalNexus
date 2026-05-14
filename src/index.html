@@ -3,7 +3,7 @@
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <title>NexusPortal</title>
+        <title>PortalNexus</title>
         <link rel="stylesheet" href="styles.css" />
         <script src="/main.js" defer></script>
     </head>
@@ -13,8 +13,12 @@
             <!-- Header -->
             <header class="header">
                 <div class="header-brand">
-                    <img src="nexusportal-logo.png" alt="NexusPortal" class="header-logo" />
-                    <h1 class="header-title">NexusPortal</h1>
+                    <img
+                        src="portalnexus-logo.png"
+                        alt="PortalNexus"
+                        class="header-logo"
+                    />
+                    <h1 class="header-title">PortalNexus</h1>
                 </div>
                 <button id="settings-btn" class="icon-btn" title="Settings">
                     <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
@@ -73,8 +77,50 @@
             <!-- News feed -->
             <section class="section news-section" id="news-section">
                 <h2 class="section-title">Latest News</h2>
-                <div class="news-grid" id="news-grid">
-                    <!-- Populated by JS -->
+                <div class="news-carousel">
+                    <button
+                        class="news-arrow news-arrow-left hidden"
+                        id="news-arrow-left"
+                        aria-label="Scroll left"
+                    >
+                        <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                        >
+                            <path
+                                d="M10 3L5 8l5 5"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                            />
+                        </svg>
+                    </button>
+                    <div class="news-grid" id="news-grid">
+                        <!-- Populated by JS -->
+                    </div>
+                    <button
+                        class="news-arrow news-arrow-right hidden"
+                        id="news-arrow-right"
+                        aria-label="Scroll right"
+                    >
+                        <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                        >
+                            <path
+                                d="M6 3l5 5-5 5"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                            />
+                        </svg>
+                    </button>
                 </div>
             </section>
 

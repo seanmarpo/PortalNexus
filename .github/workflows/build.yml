@@ -1,4 +1,4 @@
-name: Build NexusPortal
+name: Build PortalNexus
 
 on:
   push:
@@ -63,7 +63,7 @@ jobs:
       - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v7
         with:
-          name: NexusPortal-linux-appimage
+          name: PortalNexus-linux-appimage
           path: src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
@@ -123,7 +123,7 @@ jobs:
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: NexusPortal-macos-dmg
+          name: PortalNexus-macos-dmg
           path: src-tauri/target/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
@@ -142,5 +142,5 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            NexusPortal-linux-appimage/*
-            NexusPortal-macos-dmg/*
+            PortalNexus-linux-appimage/*
+            PortalNexus-macos-dmg/*

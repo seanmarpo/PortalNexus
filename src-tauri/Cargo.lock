@@ -2243,27 +2243,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "nexus-portal"
-version = "0.1.4"
-dependencies = [
- "base64 0.22.1",
- "dirs",
- "fern",
- "humantime",
- "libc",
- "log",
- "rand",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tauri",
- "tauri-build",
- "tauri-plugin-opener",
- "url",
-]
-
-[[package]]
 name = "num-conv"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2765,6 +2744,27 @@ dependencies = [
  "pin-project-lite",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "portal-nexus"
+version = "0.1.4"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "fern",
+ "humantime",
+ "libc",
+ "log",
+ "rand",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "url",
 ]
 
 [[package]]

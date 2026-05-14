@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "NexusPortal",
+  "productName": "PortalNexus",
   "version": "0.1.4",
-  "identifier": "com.nexusportal.app",
+  "identifier": "com.portalnexus.app",
   "build": {
     "frontendDist": "../src"
   },
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "NexusPortal",
+        "title": "PortalNexus",
         "width": 880,
         "height": 700,
         "minHeight": 640

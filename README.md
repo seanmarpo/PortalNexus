@@ -1,16 +1,16 @@
 <p align="center">
-  <img src="src/nexusportal-logo.png" alt="NexusPortal" width="128" />
+  <img src="src/portalnexus-logo.png" alt="PortalNexus" width="128" />
 </p>
 
-# NexusPortal
+# PortalNexus
 
 An open-source alternative launcher for Old School RuneScape (OSRS), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
 
-## Why NexusPortal?
+## Why PortalNexus?
 
 - **Lightweight.** Uses the native system WebView instead of bundling Chromium. ~10MB app vs ~150MB+ for CEF-based launchers.
-- **macOS support.** Bolt doesn't support macOS. NexusPortal does.
-- **Rust backend.** Tauri IPC instead of an internal HTTP API. No C++.
+- **macOS and Linux support.** First-class support for both platforms.
+- **Rust backend.** Tauri IPC for a fast, memory-safe backend with no C++ dependencies.
 - **Portable Java.** If no system Java is found, a JRE 21 is automatically downloaded from [Eclipse Adoptium](https://adoptium.net/). Works out of the box on immutable distros like Bazzite and SteamOS.
 
 ## Features
@@ -23,18 +23,29 @@ An open-source alternative launcher for Old School RuneScape (OSRS), built with 
 - PSA banner for maintenance/downtime messages
 - Dark-themed UI
 - Configurable "close after launch" behavior
+- SHA-256 integrity verification for downloaded JRE and RuneLite files
+
+## Privacy
+
+PortalNexus is built with user privacy as a core principle:
+
+- **No telemetry.** PortalNexus does not collect, transmit, or store any analytics, usage data, or telemetry of any kind.
+- **RuneLite telemetry disabled.** When launching RuneLite, PortalNexus passes the `--disable-telemetry` flag to opt out of RuneLite's built-in telemetry.
+- **No third-party tracking.** There are no analytics SDKs, tracking pixels, or external data collection services.
+- **Local-only data.** All session data, credentials, and configuration are stored locally on your machine — nothing is sent to any server other than Jagex's own authentication and game servers.
+- **Open source.** Every line of code is auditable. You can verify exactly what the launcher does.
 
 ## Supported Platforms
 
 | Platform | Status | Build Output |
 |----------|--------|--------------|
-| macOS    | Supported | `.app` / `.dmg` |
+| macOS    | Supported | `.dmg` |
 | Linux    | Supported | `.AppImage` |
 | Windows  | Not yet | Planned |
 
 ## Download
 
-Grab the latest release for your platform from the [releases page](https://github.com/seanmarpo/NexusPortal/releases).
+Grab the latest release for your platform from the [releases page](https://github.com/seanmarpo/PortalNexus/releases).
 
 - **macOS** - download the `.dmg`
 - **Linux** - download the `.AppImage`
@@ -51,6 +62,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project 
 - [x] Token refresh on startup
 - [x] OSRS news feed and PSA banner
 - [x] GitHub Actions CI with automated releases
+- [x] SHA-256 integrity verification for downloaded files
+- [x] JRE update support
 - [ ] Windows support
 - [ ] RS3 / HDOS support
 - [ ] Flatpak packaging
@@ -58,7 +71,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project 
 
 ## Disclaimer
 
-NexusPortal is an unofficial third-party project. It is not affiliated with Jagex or any of the games it interacts with. It does not modify or automate gameplay. It downloads and runs unmodified game clients.
+PortalNexus is an unofficial third-party project. It is not affiliated with Jagex or any of the games it interacts with. It does not modify or automate gameplay. It downloads and runs unmodified game clients.
 
 ## License
 

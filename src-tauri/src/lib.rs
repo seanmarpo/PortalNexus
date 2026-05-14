@@ -334,7 +334,7 @@ async fn fetch_news() -> Result<String, String> {
     let client = reqwest::Client::new();
     let response = client
         .get("https://secure.runescape.com/m=news/latest_news.rss?oldschool=1")
-        .header("User-Agent", "NexusPortal/0.1")
+        .header("User-Agent", "PortalNexus/0.1")
         .send()
         .await
         .map_err(|e| format!("Failed to fetch news: {e}"))?;
@@ -350,7 +350,7 @@ async fn fetch_psa() -> Result<String, String> {
     let client = reqwest::Client::new();
     let response = client
         .get("https://files.publishing.production.jxp.jagex.com/osrs/osrs.json")
-        .header("User-Agent", "NexusPortal/0.1")
+        .header("User-Agent", "PortalNexus/0.1")
         .send()
         .await
         .map_err(|e| format!("Failed to fetch PSA: {e}"))?;
@@ -358,6 +358,18 @@ async fn fetch_psa() -> Result<String, String> {
         .text()
         .await
         .map_err(|e| format!("Failed to read PSA response body: {e}"))
+}
+
+/// Check if a JRE update is available from Adoptium.
+#[tauri::command]
+async fn check_jre_update() -> Result<Option<String>, String> {
+    game_manager::check_jre_update().await
+}
+
+/// Update the auto-downloaded JRE to the latest version.
+#[tauri::command]
+async fn update_jre() -> Result<String, String> {
+    game_manager::update_jre().await
 }
 
 /// Load the app configuration from disk.
@@ -550,6 +562,8 @@ pub fn run() {
             get_sessions,
             logout,
             launch_runelite,
+            check_jre_update,
+            update_jre,
             fetch_news,
             fetch_psa,
             get_config,
@@ -557,5 +571,5 @@ pub fn run() {
             open_url,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running NexusPortal");
+        .expect("error while running PortalNexus")
 }

@@ -4,11 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Returns the application data directory.
-/// On macOS: `~/Library/Application Support/com.nexusportal.app/`
-/// On Linux: `~/.local/share/com.nexusportal.app/`
+/// On macOS: `~/Library/Application Support/com.portalnexus.app/`
+/// On Linux: `~/.local/share/com.portalnexus.app/`
 fn data_dir() -> Result<PathBuf, String> {
     let base = dirs::data_dir().ok_or("Could not determine data directory")?;
-    let dir = base.join("com.nexusportal.app");
+    let dir = base.join("com.portalnexus.app");
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data directory: {e}"))?;
     }

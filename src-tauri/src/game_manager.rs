@@ -1,5 +1,6 @@
 use log::{error, info, warn};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,12 +15,75 @@ use std::process::Command;
 /// The primary path (standalone RuneLite.app) uses the user's real HOME.
 fn game_data_dir() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Could not determine home directory")?;
-    let dir = home.join(".nexusportal");
+    let dir = home.join(".portalnexus");
     if !dir.exists() {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create game data directory: {e}"))?;
     }
     Ok(dir)
+}
+
+// ---------------------------------------------------------------------------
+// Integrity hashing helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the SHA-256 hash of a file, returning the hex-encoded digest.
+fn compute_file_sha256(path: &PathBuf) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read file for hashing: {e}"))?;
+    let hash = Sha256::digest(&bytes);
+    let hex_str: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(hex_str)
+}
+
+/// Verify a file's SHA-256 hash matches the expected hash stored in a companion `.sha256` file.
+/// Returns Ok(true) if verified, Ok(false) if hash mismatch, Err if files can't be read.
+fn verify_file_hash(file_path: &PathBuf, hash_path: &PathBuf) -> Result<bool, String> {
+    if !hash_path.exists() {
+        return Ok(false); // No stored hash — treat as unverified
+    }
+    let expected = fs::read_to_string(hash_path)
+        .map_err(|e| format!("Failed to read hash file: {e}"))?
+        .trim()
+        .to_string();
+    let actual = compute_file_sha256(file_path)?;
+    Ok(actual == expected)
+}
+
+/// Compute and store the SHA-256 hash of a file in a companion `.sha256` file.
+fn store_file_hash(file_path: &PathBuf, hash_path: &PathBuf) -> Result<String, String> {
+    let hash = compute_file_sha256(file_path)?;
+    fs::write(hash_path, &hash).map_err(|e| format!("Failed to write hash file: {e}"))?;
+    info!("Stored SHA-256 hash for {}: {}", file_path.display(), hash);
+    Ok(hash)
+}
+
+/// Try to extract the JRE version string from the directory structure.
+/// Adoptium names the extracted directory like `jdk-21.0.7+6-jre`.
+fn extract_jre_version(jre_dir: &PathBuf) -> Option<String> {
+    // The version.txt might already exist from a previous download
+    let version_path = jre_dir.join("version.txt");
+    if version_path.exists() {
+        return fs::read_to_string(&version_path)
+            .ok()
+            .map(|s| s.trim().to_string());
+    }
+
+    // Try to read the release file that Adoptium includes
+    let release_path = jre_dir.join("release");
+    if release_path.exists() {
+        if let Ok(content) = fs::read_to_string(&release_path) {
+            for line in content.lines() {
+                if line.starts_with("JAVA_VERSION=") {
+                    return Some(
+                        line.trim_start_matches("JAVA_VERSION=")
+                            .trim_matches('"')
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -30,17 +94,36 @@ fn game_data_dir() -> Result<PathBuf, String> {
 ///
 /// RuneLite supports Java 11, 17, and 21.  We prefer newer versions.
 ///
+/// This function is only called from the `java -jar` fallback path
+/// (Strategy 2).  When the standalone RuneLite.app is present on macOS,
+/// it is launched directly and this function is never invoked.
+///
 /// Search order:
-/// 0. Previously downloaded JRE in `~/.nexusportal/jre/` (auto-downloaded)
-/// 1. JRE bundled with the standalone RuneLite.app (macOS only)
-/// 2–3. Platform-specific versioned JVM paths (macOS: java_home, Linux: /usr/lib/jvm/)
-/// 4. `JAVA_HOME/bin/java` if set
-/// 5. Platform-specific system default JVM
-/// 6. Common well-known paths (Homebrew on macOS, Snap on Linux)
-/// 7. `java` in PATH
+/// 0. Previously downloaded JRE in `~/.portalnexus/jre/` (auto-downloaded)
+/// 1–2. Platform-specific versioned JVM paths (macOS: java_home, Linux: /usr/lib/jvm/)
+/// 3. `JAVA_HOME/bin/java` if set
+/// 4. Platform-specific system default JVM
+/// 5. Common well-known paths (Homebrew on macOS, Snap on Linux)
+/// 6. `java` in PATH
 ///
 /// Returns `Err` if no Java is found anywhere (caller should auto-download).
 fn find_compatible_java() -> Result<String, String> {
+    // 0-pre. Verify integrity of cached JRE before using it
+    if let Ok(data_dir) = game_data_dir() {
+        let cached_java_check = data_dir.join("jre").join("bin").join("java");
+        let hash_path = data_dir.join("jre").join("java.sha256");
+        if cached_java_check.exists() && hash_path.exists() {
+            match verify_file_hash(&cached_java_check, &hash_path) {
+                Ok(true) => info!("Cached JRE integrity verified"),
+                Ok(false) => {
+                    warn!("Cached JRE hash mismatch — will re-download");
+                    let _ = fs::remove_dir_all(data_dir.join("jre"));
+                }
+                Err(e) => warn!("Could not verify cached JRE hash: {e}"),
+            }
+        }
+    }
+
     // 0. Check for previously auto-downloaded JRE
     if let Ok(data_dir) = game_data_dir() {
         let cached_java = data_dir.join("jre").join("bin").join("java");
@@ -50,24 +133,10 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 1. JRE bundled with RuneLite.app (macOS only)
+    // 1–2. macOS: request a specific compatible version via /usr/libexec/java_home
     #[cfg(target_os = "macos")]
     {
-        let runelite_jre =
-            PathBuf::from("/Applications/RuneLite.app/Contents/Resources/jre/bin/java");
-        if runelite_jre.exists() {
-            info!(
-                "Found compatible Java from RuneLite.app bundle: {}",
-                runelite_jre.display()
-            );
-            return Ok(runelite_jre.to_string_lossy().into_owned());
-        }
-    }
-
-    // 2–3. macOS: request a specific compatible version via /usr/libexec/java_home
-    #[cfg(target_os = "macos")]
-    {
-        for version in &["17", "11"] {
+        for version in &["21", "17", "11"] {
             if let Ok(output) = Command::new("/usr/libexec/java_home")
                 .args(["-v", version])
                 .output()
@@ -88,7 +157,7 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 2–3. Linux: check well-known JVM paths (prefer 21, then 17, then 11)
+    // 1–2. Linux: check well-known JVM paths (prefer 21, then 17, then 11)
     #[cfg(target_os = "linux")]
     {
         let linux_jvm_paths = [
@@ -111,7 +180,7 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 4. JAVA_HOME (user override)
+    // 3. JAVA_HOME (user override)
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let candidate = PathBuf::from(&java_home).join("bin").join("java");
         if candidate.exists() {
@@ -121,7 +190,7 @@ fn find_compatible_java() -> Result<String, String> {
         warn!("JAVA_HOME is set ({java_home}) but bin/java not found there");
     }
 
-    // 5. macOS: system default
+    // 4. macOS: system default
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = Command::new("/usr/libexec/java_home").output() {
@@ -136,7 +205,7 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 5. Linux: system default JVM symlinks
+    // 4. Linux: system default JVM symlinks
     #[cfg(target_os = "linux")]
     {
         let linux_defaults = [
@@ -152,20 +221,22 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 6. Well-known paths (Homebrew on Apple Silicon, Homebrew on Intel, system)
+    // 5. Well-known paths (Homebrew on Apple Silicon, Homebrew on Intel, system)
     #[cfg(target_os = "macos")]
     let well_known: &[&str] = &[
+        "/opt/homebrew/opt/openjdk@21/bin/java",
         "/opt/homebrew/opt/openjdk@17/bin/java",
         "/opt/homebrew/opt/openjdk@11/bin/java",
         "/opt/homebrew/opt/openjdk/bin/java",
         "/opt/homebrew/bin/java",
+        "/usr/local/opt/openjdk@21/bin/java",
         "/usr/local/opt/openjdk@17/bin/java",
         "/usr/local/opt/openjdk@11/bin/java",
         "/usr/local/opt/openjdk/bin/java",
         "/usr/local/bin/java",
         "/usr/bin/java",
     ];
-    // 6. Well-known paths (Snap, system binary)
+    // 5. Well-known paths (Snap, system binary)
     #[cfg(target_os = "linux")]
     let well_known: &[&str] = &["/snap/openjdk/current/jdk/bin/java", "/usr/bin/java"];
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -183,7 +254,7 @@ fn find_compatible_java() -> Result<String, String> {
         }
     }
 
-    // 7. Check if `java` exists in PATH
+    // 6. Check if `java` exists in PATH
     if let Ok(output) = Command::new("which").arg("java").output() {
         if output.status.success() {
             let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -202,7 +273,7 @@ fn find_compatible_java() -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 /// Download a portable JRE 21 from Eclipse Adoptium (Temurin) and cache it
-/// in `~/.nexusportal/jre/`.  Returns the path to `jre/bin/java`.
+/// in `~/.portalnexus/jre/`.  Returns the path to `jre/bin/java`.
 async fn download_jre() -> Result<String, String> {
     let data_dir = game_data_dir()?;
     let jre_dir = data_dir.join("jre");
@@ -224,7 +295,7 @@ async fn download_jre() -> Result<String, String> {
     info!("Downloading JRE 21 from Adoptium ({os}/{arch})…");
 
     let client = reqwest::Client::builder()
-        .user_agent("NexusPortal/0.1")
+        .user_agent("PortalNexus/0.1")
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
@@ -301,6 +372,19 @@ async fn download_jre() -> Result<String, String> {
     }
 
     info!("JRE 21 installed to {}", jre_dir.display());
+
+    // Store hash of java binary for integrity verification
+    let hash_path = jre_dir.join("java.sha256");
+    store_file_hash(&java_bin, &hash_path)?;
+
+    // Extract and store version from the extracted directory name
+    if let Some(version) = extract_jre_version(&jre_dir) {
+        let version_path = jre_dir.join("version.txt");
+        fs::write(&version_path, &version)
+            .map_err(|e| format!("Failed to write JRE version file: {e}"))?;
+        info!("JRE version: {version}");
+    }
+
     Ok(java_bin.to_string_lossy().into_owned())
 }
 
@@ -323,6 +407,99 @@ fn platform_for_adoptium() -> Result<(&'static str, &'static str), String> {
     };
 
     Ok((os, arch))
+}
+
+// ---------------------------------------------------------------------------
+// JRE update support
+// ---------------------------------------------------------------------------
+
+/// Adoptium API response for latest asset info.
+#[derive(Debug, Deserialize)]
+struct AdoptiumAsset {
+    version: AdoptiumVersion,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptiumVersion {
+    semver: String,
+}
+
+/// Check if a newer JRE is available from Adoptium.
+/// Returns `Some(latest_version)` if an update is available, `None` if up to date.
+pub async fn check_jre_update() -> Result<Option<String>, String> {
+    let data_dir = game_data_dir()?;
+    let version_path = data_dir.join("jre").join("version.txt");
+
+    if !version_path.exists() {
+        return Ok(None); // No JRE installed, nothing to update
+    }
+
+    let current = fs::read_to_string(&version_path)
+        .map_err(|e| format!("Failed to read JRE version: {e}"))?
+        .trim()
+        .to_string();
+
+    let (os, arch) = platform_for_adoptium()?;
+    let url = format!(
+        "https://api.adoptium.net/v3/assets/latest/21/hotspot?os={os}&architecture={arch}&image_type=jre&vendor=eclipse"
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("PortalNexus/0.1")
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+
+    let assets: Vec<AdoptiumAsset> = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Adoptium API request failed: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Adoptium response: {e}"))?;
+
+    let latest = assets.first().ok_or("No JRE assets found from Adoptium")?;
+
+    let latest_version = &latest.version.semver;
+
+    if latest_version != &current {
+        info!("JRE update available: {current} → {latest_version}");
+        Ok(Some(latest_version.clone()))
+    } else {
+        info!("JRE is up to date ({current})");
+        Ok(None)
+    }
+}
+
+/// Update the JRE to the latest version from Adoptium.
+/// Removes the existing JRE and downloads a fresh copy.
+/// Returns the new version string.
+pub async fn update_jre() -> Result<String, String> {
+    let data_dir = game_data_dir()?;
+    let jre_dir = data_dir.join("jre");
+
+    // Remove existing JRE
+    if jre_dir.exists() {
+        info!("Removing existing JRE for update…");
+        fs::remove_dir_all(&jre_dir).map_err(|e| format!("Failed to remove existing JRE: {e}"))?;
+    }
+
+    // Download fresh JRE
+    let java_path = download_jre().await?;
+
+    // Read the version that was just installed
+    let version_path = jre_dir.join("version.txt");
+    let version = if version_path.exists() {
+        fs::read_to_string(&version_path)
+            .unwrap_or_else(|_| "unknown".to_string())
+            .trim()
+            .to_string()
+    } else {
+        "unknown".to_string()
+    };
+
+    info!("JRE updated to version {version} (java: {java_path})");
+    Ok(version)
 }
 
 // ---------------------------------------------------------------------------
@@ -361,7 +538,7 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
     let id_file = runelite_asset_id_path()?;
 
     let client = reqwest::Client::builder()
-        .user_agent("NexusPortal/0.1")
+        .user_agent("PortalNexus/0.1")
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
@@ -396,7 +573,22 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 
     if jar.exists() && local_id.trim() == remote_id {
         info!("RuneLite jar is up to date (asset id {remote_id})");
-        return Ok(jar);
+        // Verify integrity of cached jar
+        let hash_path = jar.with_extension("jar.sha256");
+        match verify_file_hash(&jar, &hash_path) {
+            Ok(true) => {
+                info!("RuneLite jar integrity verified");
+                return Ok(jar);
+            }
+            Ok(false) => {
+                warn!("RuneLite jar hash mismatch — re-downloading");
+                // Fall through to download
+            }
+            Err(e) => {
+                warn!("Could not verify RuneLite jar hash: {e} — re-downloading");
+                // Fall through to download
+            }
+        }
     }
 
     // Download the jar.
@@ -412,6 +604,10 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 
     fs::write(&jar, &bytes).map_err(|e| format!("Failed to write RuneLite jar: {e}"))?;
     fs::write(&id_file, &remote_id).map_err(|e| format!("Failed to write asset id file: {e}"))?;
+
+    // Compute and store SHA-256 hash for integrity verification
+    let hash_path = jar.with_extension("jar.sha256");
+    store_file_hash(&jar, &hash_path)?;
 
     info!("RuneLite.jar downloaded ({} bytes)", bytes.len());
     Ok(jar)
@@ -431,7 +627,7 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 /// **Strategy 2 — `java -jar runelite.jar`** (fallback, only strategy on Linux):
 ///   Download the RuneLite launcher JAR from GitHub and run it with a compatible
 ///   Java (preferring 17, then 11).  Overrides `user.home` and `HOME` to isolate
-///   RuneLite data in `~/.nexusportal/`.  This matches Bolt's behaviour on Linux.
+///   RuneLite data in `~/.portalnexus/`.  This matches Bolt's behaviour on Linux.
 pub async fn launch_runelite(
     session_id: &str,
     character_id: &str,
@@ -521,7 +717,7 @@ fn launch_runelite_app(
 /// Also sets `HOME={data_dir}` (matching Bolt's `setenv("HOME", ..., true)`).
 ///
 /// If no system Java is found, automatically downloads a portable JRE 21
-/// from Eclipse Adoptium and caches it in `~/.nexusportal/jre/`.
+/// from Eclipse Adoptium and caches it in `~/.portalnexus/jre/`.
 async fn launch_runelite_jar(
     session_id: &str,
     character_id: &str,
@@ -574,7 +770,7 @@ async fn launch_runelite_jar(
         .stdin(std::process::Stdio::null());
 
     // On Unix, detach the child into its own session (setsid) so it is fully
-    // independent of NexusPortal's process group.  This matches Bolt's
+    // independent of PortalNexus's process group.  This matches Bolt's
     // `setsid()` call in the SETUPCHILD macro.
     #[cfg(unix)]
     {

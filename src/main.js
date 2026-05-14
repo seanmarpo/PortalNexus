@@ -1,5 +1,5 @@
 // ============================================================
-// NexusPortal – Main application logic
+// PortalNexus – Main application logic
 // ============================================================
 
 const { invoke } = window.__TAURI__.core;
@@ -28,8 +28,14 @@ let $accountsArea,
   $settingsPanel,
   $closeAfterLaunch,
   $newsGrid,
+  $newsArrowLeft,
+  $newsArrowRight,
   $psaBanner,
   $psaText;
+
+// News carousel state
+let newsScrollIndex = 0;
+let newsItemCount = 0;
 
 // ============================================================
 // Initialisation
@@ -44,6 +50,8 @@ async function init() {
   $closeAfterLaunch = document.getElementById("close-after-launch");
 
   $newsGrid = document.getElementById("news-grid");
+  $newsArrowLeft = document.getElementById("news-arrow-left");
+  $newsArrowRight = document.getElementById("news-arrow-right");
   $psaBanner = document.getElementById("psa-banner");
   $psaText = document.getElementById("psa-text");
 
@@ -66,18 +74,22 @@ async function init() {
 
   $playBtn.addEventListener("click", handleLaunch);
 
-  // --- Convert vertical scroll wheel to horizontal scroll in the news grid ---
-  // This lets users without a trackpad scroll through news cards with a regular mouse wheel.
-  $newsGrid.addEventListener(
-    "wheel",
-    (e) => {
-      if (e.deltaY !== 0) {
-        e.preventDefault();
-        $newsGrid.scrollLeft += e.deltaY * 7;
-      }
-    },
-    { passive: false },
-  );
+  // --- News carousel arrow buttons ---
+  $newsArrowLeft.addEventListener("click", () => scrollNews(-1));
+  $newsArrowRight.addEventListener("click", () => scrollNews(1));
+
+  // --- Arrow key navigation for news carousel ---
+  document.addEventListener("keydown", (e) => {
+    // Only handle arrow keys when no input/select is focused
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+
+    if (e.key === "ArrowLeft") {
+      scrollNews(-1);
+    } else if (e.key === "ArrowRight") {
+      scrollNews(1);
+    }
+  });
 
   // --- Listen for auth-success from Tauri backend ---
   await listen("auth-success", async () => {
@@ -422,8 +434,8 @@ function formatNewsDate(dateStr) {
 // News Feed
 // ============================================================
 
-const NEWS_CACHE_KEY = "nexusportal:news";
-const NEWS_CACHE_TS_KEY = "nexusportal:news:ts";
+const NEWS_CACHE_KEY = "portalnexus:news";
+const NEWS_CACHE_TS_KEY = "portalnexus:news:ts";
 const NEWS_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours
 
 /** Show skeleton loading placeholders in the news grid */
@@ -472,6 +484,9 @@ function renderNewsItems(items) {
   if (!items || items.length === 0) {
     $newsGrid.innerHTML =
       '<div style="color:var(--text-muted);font-size:0.85rem;padding:8px 0;">No news available.</div>';
+    newsItemCount = 0;
+    newsScrollIndex = 0;
+    updateNewsArrows();
     return;
   }
 
@@ -491,6 +506,11 @@ function renderNewsItems(items) {
 
   $newsGrid.innerHTML = html;
 
+  // Reset carousel position and update arrow visibility
+  newsItemCount = items.length;
+  newsScrollIndex = 0;
+  applyNewsScroll();
+
   // Bind click handlers to open articles in external browser
   $newsGrid.querySelectorAll(".news-card").forEach((card) => {
     card.addEventListener("click", () => {
@@ -500,6 +520,53 @@ function renderNewsItems(items) {
       }
     });
   });
+}
+
+/** Calculate how many news cards are visible at once */
+function visibleCardCount() {
+  const gridWidth = $newsGrid.clientWidth;
+  const cardWidth = 240; // min-width of .news-card
+  const gap = 12; // gap in .news-grid
+  return Math.max(1, Math.floor((gridWidth + gap) / (cardWidth + gap)));
+}
+
+/** Scroll the news carousel by `dir` cards (-1 = left, +1 = right) */
+function scrollNews(dir) {
+  const maxIndex = Math.max(0, newsItemCount - visibleCardCount());
+  newsScrollIndex = Math.max(0, Math.min(maxIndex, newsScrollIndex + dir));
+  applyNewsScroll();
+}
+
+/** Apply the current scroll position and update arrow visibility */
+function applyNewsScroll() {
+  const cards = $newsGrid.querySelectorAll(".news-card");
+  if (cards.length === 0) return;
+
+  const cardWidth = 240;
+  const gap = 12;
+  const offset = newsScrollIndex * (cardWidth + gap);
+
+  // Use margin to shift all cards — avoids scroll/overflow entirely
+  cards[0].style.marginLeft = offset > 0 ? `-${offset}px` : "0";
+
+  updateNewsArrows();
+}
+
+/** Show/hide arrow buttons based on current position */
+function updateNewsArrows() {
+  const maxIndex = Math.max(0, newsItemCount - visibleCardCount());
+
+  if (newsScrollIndex > 0) {
+    $newsArrowLeft.classList.remove("hidden");
+  } else {
+    $newsArrowLeft.classList.add("hidden");
+  }
+
+  if (newsScrollIndex < maxIndex) {
+    $newsArrowRight.classList.remove("hidden");
+  } else {
+    $newsArrowRight.classList.add("hidden");
+  }
 }
 
 /** Fetch the OSRS news feed (with 6-hour localStorage cache) */

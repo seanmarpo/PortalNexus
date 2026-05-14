@@ -1,4 +1,4 @@
-# Contributing to NexusPortal
+# Contributing to PortalNexus
 
 ## Prerequisites
 
@@ -29,14 +29,14 @@ npm run tauri build
 ```
 
 Build outputs:
-- macOS: `src-tauri/target/release/bundle/macos/NexusPortal.app`
-- macOS DMG: `src-tauri/target/release/bundle/dmg/NexusPortal_<version>_aarch64.dmg`
-- Linux: `src-tauri/target/release/bundle/appimage/NexusPortal_<version>_amd64.AppImage`
+- macOS: `src-tauri/target/release/bundle/macos/PortalNexus.app`
+- macOS DMG: `src-tauri/target/release/bundle/dmg/PortalNexus_<version>_aarch64.dmg`
+- Linux: `src-tauri/target/release/bundle/appimage/PortalNexus_<version>_amd64.AppImage`
 
 ## Project Structure
 
 ```
-NexusPortal/
+PortalNexus/
 ├── src/                          # Frontend (vanilla JS, no framework)
 │   ├── index.html                # Main UI layout
 │   ├── main.js                   # App logic, state, rendering, IPC calls
@@ -115,3 +115,5 @@ Typical release flow:
 **Session management.** Tokens are persisted locally and refreshed on startup if they're close to expiry. Multiple Jagex accounts can be signed in at once.
 
 **Game launch.** When you click Play, RuneLite is downloaded (if needed) and launched with the selected account's session credentials. On macOS, the standalone RuneLite.app is preferred if installed. On Linux (or as a fallback), `java -jar runelite.jar` is used. If no system Java is found, a portable JRE 21 is downloaded automatically from Adoptium (~45 MB, one-time).
+
+**Integrity verification.** Downloaded files (RuneLite.jar and the auto-downloaded JRE) are verified using SHA-256 checksums. After each download, a hash is computed and stored alongside the file. On subsequent launches, the hash is re-verified to detect any on-disk tampering. If a mismatch is detected, the file is re-downloaded automatically.

@@ -6,11 +6,11 @@ use std::path::PathBuf;
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
 
 /// Returns the logs directory.
-/// On macOS: `~/Library/Application Support/com.nexusportal.app/logs/`
-/// On Linux: `~/.local/share/com.nexusportal.app/logs/`
+/// On macOS: `~/Library/Application Support/com.portalnexus.app/logs/`
+/// On Linux: `~/.local/share/com.portalnexus.app/logs/`
 fn logs_dir() -> Result<PathBuf, String> {
     let base = dirs::data_dir().ok_or("Could not determine data directory")?;
-    let dir = base.join("com.nexusportal.app").join("logs");
+    let dir = base.join("com.portalnexus.app").join("logs");
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create logs directory: {e}"))?;
     }
@@ -75,13 +75,13 @@ pub fn setup() {
 /// appending, and return a configured `fern::Dispatch`.
 fn build_file_dispatch() -> Result<fern::Dispatch, String> {
     let dir = logs_dir()?;
-    let log_path = dir.join("nexusportal.log");
+    let log_path = dir.join("portalnexus.log");
 
     // Simple rotation: rename current log to .old if it's too large.
     if log_path.exists() {
         if let Ok(meta) = fs::metadata(&log_path) {
             if meta.len() > MAX_LOG_SIZE {
-                let old_path = dir.join("nexusportal.log.old");
+                let old_path = dir.join("portalnexus.log.old");
                 let _ = fs::rename(&log_path, &old_path);
             }
         }

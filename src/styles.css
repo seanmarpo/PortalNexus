@@ -1,5 +1,5 @@
 /* ============================================================
-   NexusPortal – Dark theme with cyan-blue portal accents
+   PortalNexus – Dark theme with cyan-blue portal accents
    ============================================================ */
 
 /* --- Reset & base --- */
@@ -397,29 +397,66 @@ body {
     flex-direction: column;
 }
 
+.news-carousel {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+}
+
+.news-arrow {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 2;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 1px solid var(--border-card);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+        color 0.15s,
+        background 0.15s,
+        border-color 0.15s,
+        opacity 0.2s;
+    opacity: 0.9;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+.news-arrow:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--bg-card);
+    opacity: 1;
+}
+
+.news-arrow-left {
+    left: -4px;
+}
+
+.news-arrow-right {
+    right: -4px;
+}
+
+.news-arrow.hidden {
+    opacity: 0;
+    pointer-events: none;
+}
+
 .news-grid {
     display: flex;
     flex: 1;
-    overflow-x: auto;
+    overflow: hidden;
     gap: 12px;
     padding-top: 4px;
     padding-bottom: 12px;
-    scroll-snap-type: x mandatory;
-    -webkit-overflow-scrolling: touch;
     align-items: stretch;
-}
-
-.news-grid::-webkit-scrollbar {
-    height: 6px;
-}
-
-.news-grid::-webkit-scrollbar-track {
-    background: transparent;
-}
-
-.news-grid::-webkit-scrollbar-thumb {
-    background: var(--border-card);
-    border-radius: 3px;
 }
 
 /* --- News cards --- */
@@ -427,7 +464,6 @@ body {
     min-width: 240px;
     max-width: 240px;
     flex-shrink: 0;
-    scroll-snap-align: start;
     background: var(--bg-card);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-lg);
@@ -436,7 +472,8 @@ body {
     transition:
         border-color 0.15s,
         background 0.15s,
-        transform 0.15s;
+        transform 0.15s,
+        margin-left 0.3s ease;
     display: flex;
     flex-direction: column;
 }
