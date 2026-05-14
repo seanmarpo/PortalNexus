@@ -3,13 +3,14 @@ use log::{error, info};
 use std::fs;
 use std::path::PathBuf;
 
-/// Returns the application data directory.
-/// On macOS: `~/Library/Application Support/com.portalnexus.app/`
-/// On Linux: `~/.local/share/com.portalnexus.app/`
-/// On Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\`
+/// Returns the application data directory: `~/.portalnexus/`
+///
+/// All PortalNexus data (credentials, config, JRE, RuneLite, logs) lives
+/// under a single directory in the user's home folder, consistent across
+/// all platforms.
 fn data_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_dir().ok_or("Could not determine data directory")?;
-    let dir = base.join("com.portalnexus.app");
+    let home = dirs::home_dir().ok_or("Could not determine home directory")?;
+    let dir = home.join(".portalnexus");
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create data directory: {e}"))?;
     }

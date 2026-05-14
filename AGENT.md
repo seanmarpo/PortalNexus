@@ -143,25 +143,21 @@ If no Java is found, `download_jre()` automatically downloads a portable JRE 21 
 
 ### Data Storage
 
-**Launcher data** — platform-specific app data directory:
-- macOS: `~/Library/Application Support/com.portalnexus.app/`
-- Linux: `~/.local/share/com.portalnexus.app/`
-- Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\`
+All PortalNexus data lives in a single directory: `~/.portalnexus/`
+
+This path is consistent across all platforms (macOS, Linux, Windows).
 
 Contents:
 
 - `credentials.json` — persisted sessions (tokens, user, accounts)
 - `config.json` — app settings
-- `osrs/` — extracted OSRS official client (`.app` bundle)
-
-**Game data** (Strategy 2 / `java -jar` only) — `~/.portalnexus/`:
-
+- `logs/` — log files (`portalnexus.log`, rotated at 5 MB)
 - `jre/` — auto-downloaded JRE 21 from Adoptium (if no system Java found)
 - `runelite.jar` — cached RuneLite launcher JAR
 - `runelite_asset_id.txt` — GitHub asset ID for update checking
 - `.runelite/` — RuneLite's own data (created by RuneLite when `user.home` points here)
 
-When using Strategy 1 (standalone RuneLite.app), RuneLite stores its data in the user's real `~/.runelite/` directory (no `user.home` override needed).
+When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite stores its data in the user's real `~/.runelite/` directory (no `user.home` override needed).
 
 ## Data Structures
 

@@ -5,13 +5,10 @@ use std::path::PathBuf;
 /// Maximum log file size before rotation (5 MB).
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
 
-/// Returns the logs directory.
-/// On macOS: `~/Library/Application Support/com.portalnexus.app/logs/`
-/// On Linux: `~/.local/share/com.portalnexus.app/logs/`
-/// On Windows: `C:\Users\<user>\AppData\Roaming\com.portalnexus.app\logs\`
+/// Returns the logs directory: `~/.portalnexus/logs/`
 fn logs_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_dir().ok_or("Could not determine data directory")?;
-    let dir = base.join("com.portalnexus.app").join("logs");
+    let home = dirs::home_dir().ok_or("Could not determine home directory")?;
+    let dir = home.join(".portalnexus").join("logs");
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create logs directory: {e}"))?;
     }

@@ -6,13 +6,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 // ---------------------------------------------------------------------------
-// Game data directory (used only by the java -jar fallback path)
+// Game data directory
 // ---------------------------------------------------------------------------
 
-/// Returns a short, space-free directory for game client data.
+/// Returns the PortalNexus data directory: `~/.portalnexus/`
 ///
-/// Only used when launching via `java -jar runelite.jar` (fallback path).
-/// The primary path (standalone RuneLite.app) uses the user's real HOME.
+/// All launcher data lives here: credentials, config, logs, JRE, RuneLite jar.
 fn game_data_dir() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or("Could not determine home directory")?;
     let dir = home.join(".portalnexus");

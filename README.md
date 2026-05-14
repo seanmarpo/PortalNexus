@@ -70,6 +70,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project 
 - [ ] Flatpak packaging
 - [ ] Auto-updates for the launcher itself
 
+## Data Location
+
+All PortalNexus data is stored in `~/.portalnexus/` on every platform. This includes saved sessions, app configuration, logs, the auto-downloaded JRE, and cached RuneLite files. To completely remove PortalNexus data from your system, uninstall the app and delete this directory.
+
 ## Disclaimer
 
 PortalNexus is an unofficial third-party project. It is not affiliated with Jagex or any of the games it interacts with. It does not modify or automate gameplay. It downloads and runs unmodified game clients.
