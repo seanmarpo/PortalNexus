@@ -9,21 +9,23 @@ An open-source alternative launcher for Old School RuneScape (OSRS), built with 
 ## Why PortalNexus?
 
 - **Lightweight.** Uses the native system WebView instead of bundling Chromium. ~10MB app vs ~150MB+ for CEF-based launchers.
-- **macOS and Linux support.** First-class support for both platforms.
+- **Cross-platform.** First-class support for macOS, Linux, and Windows.
 - **Rust backend.** Tauri IPC for a fast, memory-safe backend with no C++ dependencies.
-- **Portable Java.** If no system Java is found, a JRE 21 is automatically downloaded from [Eclipse Adoptium](https://adoptium.net/). Works out of the box on immutable distros like Bazzite and SteamOS.
+- **Portable Java.** If no system Java is found, a JRE 21 is automatically downloaded from [Eclipse Adoptium](https://adoptium.net/). Works out of the box on immutable distros like Bazzite and SteamOS, or Windows machines without Java.
 
 ## Features
 
 - Jagex Account login via OAuth2 PKCE (two-step flow handled automatically)
 - Multi-account support with character selection
 - Session persistence and automatic token refresh on startup
-- RuneLite download and launch (standalone .app on macOS, java -jar on Linux)
+- RuneLite download and launch (RuneLite.app on macOS, RuneLite.exe on Windows, java -jar fallback on all platforms)
+- Automatic JRE 21 download if no system Java is found
+- JRE update checking via Adoptium API
+- SHA-256 integrity verification for downloaded JRE and RuneLite files
 - OSRS news feed with thumbnail cards (6-hour cache)
 - PSA banner for maintenance/downtime messages
-- Dark-themed UI
+- Dark-themed UI with arrow-key navigable news carousel
 - Configurable "close after launch" behavior
-- SHA-256 integrity verification for downloaded JRE and RuneLite files
 
 ## Privacy
 
