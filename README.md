@@ -4,7 +4,7 @@
 
 # PortalNexus
 
-An open-source alternative launcher for Old School RuneScape (OSRS), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
+An open-source alternative launcher for Old School RuneScape (OSRS) via [RuneLite](https://runelite.net/), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
 
 ## Why PortalNexus?
 
