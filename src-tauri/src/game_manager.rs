@@ -2,24 +2,19 @@ use log::{error, info, warn};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use tauri::Emitter;
 
-// ---------------------------------------------------------------------------
-// Game data directory
-// ---------------------------------------------------------------------------
-
-/// Returns the PortalNexus data directory: `~/.portalnexus/`
-///
-/// All launcher data lives here: credentials, config, logs, JRE, RuneLite jar.
-fn game_data_dir() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or("Could not determine home directory")?;
-    let dir = home.join(".portalnexus");
-    if !dir.exists() {
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("Failed to create game data directory: {e}"))?;
+/// Encode a byte slice as a lowercase hex string without per-byte allocation.
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{:02x}", b);
     }
-    Ok(dir)
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -27,16 +22,28 @@ fn game_data_dir() -> Result<PathBuf, String> {
 // ---------------------------------------------------------------------------
 
 /// Compute the SHA-256 hash of a file, returning the hex-encoded digest.
-fn compute_file_sha256(path: &PathBuf) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read file for hashing: {e}"))?;
-    let hash = Sha256::digest(&bytes);
-    let hex_str: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
-    Ok(hex_str)
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open file for hashing: {e}"))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read file for hashing: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hash = hasher.finalize();
+    Ok(hex_encode(&hash))
 }
 
 /// Verify a file's SHA-256 hash matches the expected hash stored in a companion `.sha256` file.
 /// Returns Ok(true) if verified, Ok(false) if hash mismatch, Err if files can't be read.
-fn verify_file_hash(file_path: &PathBuf, hash_path: &PathBuf) -> Result<bool, String> {
+fn verify_file_hash(file_path: &Path, hash_path: &Path) -> Result<bool, String> {
     if !hash_path.exists() {
         return Ok(false); // No stored hash — treat as unverified
     }
@@ -49,16 +56,17 @@ fn verify_file_hash(file_path: &PathBuf, hash_path: &PathBuf) -> Result<bool, St
 }
 
 /// Compute and store the SHA-256 hash of a file in a companion `.sha256` file.
-fn store_file_hash(file_path: &PathBuf, hash_path: &PathBuf) -> Result<String, String> {
+fn store_file_hash(file_path: &Path, hash_path: &Path) -> Result<String, String> {
     let hash = compute_file_sha256(file_path)?;
-    fs::write(hash_path, &hash).map_err(|e| format!("Failed to write hash file: {e}"))?;
+    crate::paths::write_private_file(hash_path, hash.as_bytes())
+        .map_err(|e| format!("Failed to write hash file: {e}"))?;
     info!("Stored SHA-256 hash for {}: {}", file_path.display(), hash);
     Ok(hash)
 }
 
 /// Try to extract the JRE version string from the directory structure.
 /// Adoptium names the extracted directory like `jdk-21.0.7+6-jre`.
-fn extract_jre_version(jre_dir: &PathBuf) -> Option<String> {
+fn extract_jre_version(jre_dir: &Path) -> Option<String> {
     // The version.txt might already exist from a previous download
     let version_path = jre_dir.join("version.txt");
     if version_path.exists() {
@@ -120,7 +128,7 @@ fn find_compatible_java() -> Result<String, String> {
     let java_bin_name = java_binary_name();
 
     // 0-pre. Verify integrity of cached JRE before using it
-    if let Ok(data_dir) = game_data_dir() {
+    if let Ok(data_dir) = crate::paths::data_dir() {
         let cached_java_check = data_dir.join("jre").join("bin").join(java_bin_name);
         let hash_path = data_dir.join("jre").join("java.sha256");
         if cached_java_check.exists() && hash_path.exists() {
@@ -136,7 +144,7 @@ fn find_compatible_java() -> Result<String, String> {
     }
 
     // 0. Check for previously auto-downloaded JRE
-    if let Ok(data_dir) = game_data_dir() {
+    if let Ok(data_dir) = crate::paths::data_dir() {
         let cached_java = data_dir.join("jre").join("bin").join(java_bin_name);
         if cached_java.exists() {
             info!("Using cached JRE: {}", cached_java.display());
@@ -338,8 +346,8 @@ fn find_compatible_java() -> Result<String, String> {
 
 /// Download a portable JRE 21 from Eclipse Adoptium (Temurin) and cache it
 /// in `~/.portalnexus/jre/`.  Returns the path to the java binary.
-async fn download_jre() -> Result<String, String> {
-    let data_dir = game_data_dir()?;
+async fn download_jre(app: &tauri::AppHandle) -> Result<String, String> {
+    let data_dir = crate::paths::data_dir()?;
     let jre_dir = data_dir.join("jre");
     let java_bin = jre_dir.join("bin").join(java_binary_name());
 
@@ -352,29 +360,45 @@ async fn download_jre() -> Result<String, String> {
     // Determine platform
     let (os, arch) = platform_for_adoptium()?;
 
-    let url = format!(
-        "https://api.adoptium.net/v3/binary/latest/21/ga/{os}/{arch}/jre/hotspot/normal/eclipse"
+    // Fetch asset metadata to get the upstream checksum and download link
+    let metadata_url = format!(
+        "https://api.adoptium.net/v3/assets/latest/21/hotspot?os={os}&architecture={arch}&image_type=jre&vendor=eclipse"
     );
 
-    info!("Downloading JRE 21 from Adoptium ({os}/{arch})…");
+    info!("Fetching JRE 21 metadata from Adoptium ({os}/{arch})\u{2026}");
 
-    let client = reqwest::Client::builder()
-        .user_agent("PortalNexus/0.1")
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
-    let response = client
-        .get(&url)
+    let assets: Vec<AdoptiumAsset> = crate::http::CLIENT
+        .get(&metadata_url)
         .send()
         .await
-        .map_err(|e| format!("JRE download request failed: {e}"))?;
+        .map_err(|e| format!("Adoptium metadata request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Adoptium metadata API returned error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Adoptium metadata: {e}"))?;
 
-    if !response.status().is_success() {
+    let asset = assets.first().ok_or("No JRE assets found from Adoptium")?;
+    let expected_checksum = &asset.binary.package.checksum;
+    let download_url = &asset.binary.package.link;
+
+    if !download_url.starts_with("https://") {
         return Err(format!(
-            "JRE download failed with status: {}",
-            response.status()
+            "Refusing to download JRE from non-HTTPS URL: {download_url}"
         ));
     }
+
+    let _ = app.emit("launch-status", "Downloading Java Runtime\u{2026}");
+    info!("Downloading JRE 21 from Adoptium ({os}/{arch})\u{2026}");
+
+    let mut response = crate::http::CLIENT
+        .get(download_url)
+        .timeout(crate::http::DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("JRE download request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("JRE download failed: {e}"))?;
 
     // On Windows, Adoptium serves .zip; on Unix, .tar.gz
     // Windows 10+ has built-in tar.exe that handles both formats
@@ -383,17 +407,43 @@ async fn download_jre() -> Result<String, String> {
     #[cfg(not(target_os = "windows"))]
     let archive_path = data_dir.join("jre-download.tar.gz");
 
-    let bytes = response
-        .bytes()
+    // Stream the download to disk while computing SHA-256 incrementally.
+    // This avoids holding the entire ~45 MB archive in memory.
+    let mut archive_file = crate::paths::create_private_file(&archive_path)
+        .map_err(|e| format!("Failed to create JRE archive file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read JRE download: {e}"))?;
+        .map_err(|e| format!("JRE download stream error: {e}"))?
+    {
+        hasher.update(&chunk);
+        archive_file
+            .write_all(&chunk)
+            .map_err(|e| format!("Failed to write JRE archive chunk: {e}"))?;
+        total_bytes += chunk.len() as u64;
+    }
+
+    archive_file
+        .flush()
+        .map_err(|e| format!("Failed to flush JRE archive: {e}"))?;
+    drop(archive_file);
+
+    let actual_checksum = hex_encode(&hasher.finalize());
+    if actual_checksum != *expected_checksum {
+        let _ = fs::remove_file(&archive_path);
+        return Err(format!(
+            "JRE archive checksum mismatch: expected {expected_checksum}, got {actual_checksum}"
+        ));
+    }
+    info!("JRE archive checksum verified (SHA-256: {expected_checksum})");
 
     info!(
-        "Downloaded JRE ({} MB), extracting…",
-        bytes.len() / (1024 * 1024)
+        "Downloaded JRE ({} MB), extracting\u{2026}",
+        total_bytes / (1024 * 1024)
     );
-
-    fs::write(&archive_path, &bytes).map_err(|e| format!("Failed to write JRE archive: {e}"))?;
 
     // Extract to a temp directory first, then move into place.
     // Adoptium archives contain a top-level directory like `jdk-21.0.3+9-jre/`.
@@ -404,23 +454,33 @@ async fn download_jre() -> Result<String, String> {
     fs::create_dir_all(&extract_tmp)
         .map_err(|e| format!("Failed to create temp extract dir: {e}"))?;
 
-    #[cfg(target_os = "windows")]
-    let status = Command::new("tar")
-        .args(["xf"])
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract_tmp)
-        .status()
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
+    let _ = app.emit("launch-status", "Extracting Java Runtime\u{2026}");
 
-    #[cfg(not(target_os = "windows"))]
-    let status = Command::new("tar")
-        .args(["xzf"])
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract_tmp)
-        .status()
-        .map_err(|e| format!("Failed to run tar: {e}"))?;
+    let extract_tmp_for_tar = extract_tmp.clone();
+    let archive_path_for_tar = archive_path.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("tar")
+                .args(["xf"])
+                .arg(&archive_path_for_tar)
+                .arg("-C")
+                .arg(&extract_tmp_for_tar)
+                .status()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new("tar")
+                .args(["xzf"])
+                .arg(&archive_path_for_tar)
+                .arg("-C")
+                .arg(&extract_tmp_for_tar)
+                .status()
+        }
+    })
+    .await
+    .map_err(|e| format!("JRE extraction task failed: {e}"))?
+    .map_err(|e| format!("Failed to run tar: {e}"))?;
 
     if !status.success() {
         return Err("tar extraction failed".to_string());
@@ -454,14 +514,15 @@ async fn download_jre() -> Result<String, String> {
 
     info!("JRE 21 installed to {}", jre_dir.display());
 
-    // Store hash of java binary for integrity verification
+    // Store hash of the java binary for local integrity verification on
+    // subsequent launches (detects on-disk corruption / partial writes).
     let hash_path = jre_dir.join("java.sha256");
     store_file_hash(&java_bin, &hash_path)?;
 
     // Extract and store version from the extracted directory name
     if let Some(version) = extract_jre_version(&jre_dir) {
         let version_path = jre_dir.join("version.txt");
-        fs::write(&version_path, &version)
+        crate::paths::write_private_file(&version_path, version.as_bytes())
             .map_err(|e| format!("Failed to write JRE version file: {e}"))?;
         info!("JRE version: {version}");
     }
@@ -499,7 +560,21 @@ fn platform_for_adoptium() -> Result<(&'static str, &'static str), String> {
 /// Adoptium API response for latest asset info.
 #[derive(Debug, Deserialize)]
 struct AdoptiumAsset {
+    binary: AdoptiumBinary,
     version: AdoptiumVersion,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptiumBinary {
+    package: AdoptiumPackage,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptiumPackage {
+    /// SHA-256 checksum of the archive, provided by Adoptium.
+    checksum: String,
+    /// Direct download URL for the archive.
+    link: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -507,10 +582,40 @@ struct AdoptiumVersion {
     semver: String,
 }
 
+/// Parse a version string into comparable numeric components.
+/// Handles formats like "21.0.3", "21.0.3+9", "21.0.3+9-LTS".
+/// Build metadata (after `+`) and pre-release tags (after `-`) are stripped.
+fn parse_semver(version: &str) -> Vec<u64> {
+    let base = version.split('+').next().unwrap_or(version);
+    base.split('.')
+        .filter_map(|part| {
+            // Strip any pre-release suffix (e.g. "3-beta" → "3")
+            let numeric = part.split('-').next().unwrap_or(part);
+            numeric.parse::<u64>().ok()
+        })
+        .collect()
+}
+
+/// Returns `true` if `latest` is a newer version than `current`.
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    let cur = parse_semver(current);
+    let lat = parse_semver(latest);
+    for (c, l) in cur.iter().zip(lat.iter()) {
+        if l > c {
+            return true;
+        }
+        if l < c {
+            return false;
+        }
+    }
+    // If all shared components equal, longer version is newer (e.g. 21.0 < 21.0.1)
+    lat.len() > cur.len()
+}
+
 /// Check if a newer JRE is available from Adoptium.
 /// Returns `Some(latest_version)` if an update is available, `None` if up to date.
 pub async fn check_jre_update() -> Result<Option<String>, String> {
-    let data_dir = game_data_dir()?;
+    let data_dir = crate::paths::data_dir()?;
     let version_path = data_dir.join("jre").join("version.txt");
 
     if !version_path.exists() {
@@ -527,12 +632,7 @@ pub async fn check_jre_update() -> Result<Option<String>, String> {
         "https://api.adoptium.net/v3/assets/latest/21/hotspot?os={os}&architecture={arch}&image_type=jre&vendor=eclipse"
     );
 
-    let client = reqwest::Client::builder()
-        .user_agent("PortalNexus/0.1")
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
-    let assets: Vec<AdoptiumAsset> = client
+    let assets: Vec<AdoptiumAsset> = crate::http::CLIENT
         .get(&url)
         .send()
         .await
@@ -545,7 +645,7 @@ pub async fn check_jre_update() -> Result<Option<String>, String> {
 
     let latest_version = &latest.version.semver;
 
-    if latest_version != &current {
+    if is_newer_version(&current, latest_version) {
         info!("JRE update available: {current} → {latest_version}");
         Ok(Some(latest_version.clone()))
     } else {
@@ -557,8 +657,8 @@ pub async fn check_jre_update() -> Result<Option<String>, String> {
 /// Update the JRE to the latest version from Adoptium.
 /// Removes the existing JRE and downloads a fresh copy.
 /// Returns the new version string.
-pub async fn update_jre() -> Result<String, String> {
-    let data_dir = game_data_dir()?;
+pub async fn update_jre(app: &tauri::AppHandle) -> Result<String, String> {
+    let data_dir = crate::paths::data_dir()?;
     let jre_dir = data_dir.join("jre");
 
     // Remove existing JRE
@@ -568,7 +668,7 @@ pub async fn update_jre() -> Result<String, String> {
     }
 
     // Download fresh JRE
-    let java_path = download_jre().await?;
+    let java_path = download_jre(app).await?;
 
     // Read the version that was just installed
     let version_path = jre_dir.join("version.txt");
@@ -603,49 +703,44 @@ fn runelite_exe_path() -> Option<PathBuf> {
 
 /// Path where we cache the RuneLite jar (fallback path only).
 fn runelite_jar_path() -> Result<PathBuf, String> {
-    Ok(game_data_dir()?.join("runelite.jar"))
+    Ok(crate::paths::data_dir()?.join("runelite.jar"))
 }
 
 /// Path where we persist the last-seen RuneLite release asset ID.
 fn runelite_asset_id_path() -> Result<PathBuf, String> {
-    Ok(game_data_dir()?.join("runelite_asset_id.txt"))
+    Ok(crate::paths::data_dir()?.join("runelite_asset_id.txt"))
 }
 
-#[derive(Debug, Deserialize)]
-struct GitHubAsset {
-    id: u64,
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubRelease {
-    assets: Vec<GitHubAsset>,
-}
-
-/// Ensure the latest RuneLite jar is on disk and return its path.
-async fn ensure_runelite_jar() -> Result<PathBuf, String> {
+/// Ensure the RuneLite jar is on disk and return its path.
+///
+/// RuneLite auto-updates itself at startup, so we only need to download the
+/// jar once from GitHub.  On subsequent launches, if the jar exists and
+/// passes its local integrity check we use it directly — no network call.
+async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let jar = runelite_jar_path()?;
     let id_file = runelite_asset_id_path()?;
+    let hash_path = jar.with_extension("jar.sha256");
 
-    let client = reqwest::Client::builder()
-        .user_agent("PortalNexus/0.1")
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    // ── Fast path: jar already on disk with a valid hash ────────────
+    if jar.exists() {
+        match verify_file_hash(&jar, &hash_path) {
+            Ok(true) => {
+                info!("RuneLite jar found and integrity verified — skipping GitHub check");
+                return Ok(jar);
+            }
+            Ok(false) => {
+                warn!("RuneLite jar hash mismatch — re-downloading");
+            }
+            Err(e) => {
+                warn!("Could not verify RuneLite jar hash: {e} — re-downloading");
+            }
+        }
+    }
 
-    info!("Checking RuneLite releases on GitHub…");
-    let releases: Vec<GitHubRelease> = client
-        .get("https://api.github.com/repos/runelite/launcher/releases")
-        .send()
-        .await
-        .map_err(|e| format!("GitHub releases request failed: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse GitHub releases: {e}"))?;
-
-    let latest = releases
-        .first()
-        .ok_or("No releases found for runelite/launcher")?;
+    // ── Slow path: download from GitHub (first launch or corrupt jar) ──
+    let _ = app.emit("launch-status", "Checking for RuneLite updates\u{2026}");
+    info!("Fetching RuneLite release from GitHub\u{2026}");
+    let latest = crate::github::get_latest_release("runelite", "launcher").await?;
 
     let asset = latest
         .assets
@@ -655,52 +750,82 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 
     let remote_id = asset.id.to_string();
 
-    // Check whether we already have the latest version.
-    let local_id = if id_file.exists() {
-        fs::read_to_string(&id_file).unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    if jar.exists() && local_id.trim() == remote_id {
-        info!("RuneLite jar is up to date (asset id {remote_id})");
-        // Verify integrity of cached jar
-        let hash_path = jar.with_extension("jar.sha256");
-        match verify_file_hash(&jar, &hash_path) {
-            Ok(true) => {
-                info!("RuneLite jar integrity verified");
-                return Ok(jar);
-            }
-            Ok(false) => {
-                warn!("RuneLite jar hash mismatch — re-downloading");
-                // Fall through to download
-            }
-            Err(e) => {
-                warn!("Could not verify RuneLite jar hash: {e} — re-downloading");
-                // Fall through to download
-            }
-        }
+    if !asset.browser_download_url.starts_with("https://") {
+        return Err(format!(
+            "Refusing to download RuneLite from non-HTTPS URL: {}",
+            asset.browser_download_url
+        ));
     }
 
-    // Download the jar.
-    info!("Downloading RuneLite.jar (asset id {remote_id})…");
-    let bytes = client
+    let _ = app.emit("launch-status", "Downloading RuneLite\u{2026}");
+    info!("Downloading RuneLite.jar (asset id {remote_id})\u{2026}");
+    let mut response = crate::http::CLIENT
         .get(&asset.browser_download_url)
+        .timeout(crate::http::DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("RuneLite download failed: {e}"))?
-        .bytes()
+        .error_for_status()
+        .map_err(|e| format!("RuneLite download returned error: {e}"))?;
+
+    // Stream the download to disk while computing SHA-256 incrementally.
+    let jar_tmp = jar.with_extension("jar.tmp");
+    let mut jar_file = crate::paths::create_private_file(&jar_tmp)
+        .map_err(|e| format!("Failed to create RuneLite jar temp file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read RuneLite download: {e}"))?;
+        .map_err(|e| format!("RuneLite download stream error: {e}"))?
+    {
+        hasher.update(&chunk);
+        jar_file
+            .write_all(&chunk)
+            .map_err(|e| format!("Failed to write RuneLite jar chunk: {e}"))?;
+        total_bytes += chunk.len() as u64;
+    }
 
-    fs::write(&jar, &bytes).map_err(|e| format!("Failed to write RuneLite jar: {e}"))?;
-    fs::write(&id_file, &remote_id).map_err(|e| format!("Failed to write asset id file: {e}"))?;
+    jar_file
+        .flush()
+        .map_err(|e| format!("Failed to flush RuneLite jar: {e}"))?;
+    drop(jar_file);
 
-    // Compute and store SHA-256 hash for integrity verification
-    let hash_path = jar.with_extension("jar.sha256");
-    store_file_hash(&jar, &hash_path)?;
+    let download_hash = hex_encode(&hasher.finalize());
 
-    info!("RuneLite.jar downloaded ({} bytes)", bytes.len());
+    if let Some(ref digest) = asset.digest {
+        // GitHub's digest format is "sha256:<hex>"
+        let expected = digest
+            .strip_prefix("sha256:")
+            .ok_or_else(|| format!("Unexpected digest format from GitHub: {digest}"))?;
+        if download_hash != expected {
+            let _ = fs::remove_file(&jar_tmp);
+            return Err(format!(
+                "RuneLite.jar integrity check failed: expected SHA-256 {expected}, got {download_hash}"
+            ));
+        }
+        info!("RuneLite.jar download integrity verified (SHA-256 matches GitHub digest)");
+    } else {
+        warn!("GitHub release did not include a digest — skipping download verification");
+    }
+
+    // Atomically move verified jar into place
+    fs::rename(&jar_tmp, &jar)
+        .map_err(|e| format!("Failed to move RuneLite jar into place: {e}"))?;
+    crate::paths::write_private_file(&id_file, remote_id.as_bytes())
+        .map_err(|e| format!("Failed to write asset id file: {e}"))?;
+
+    // Store the verified hash for local integrity checks on subsequent launches.
+    crate::paths::write_private_file(&hash_path, download_hash.as_bytes())
+        .map_err(|e| format!("Failed to write hash file: {e}"))?;
+    info!(
+        "Stored SHA-256 hash for {}: {}",
+        jar.display(),
+        download_hash
+    );
+
+    info!("RuneLite.jar downloaded ({total_bytes} bytes)");
     Ok(jar)
 }
 
@@ -722,8 +847,9 @@ async fn ensure_runelite_jar() -> Result<PathBuf, String> {
 /// **Strategy 2 — `java -jar runelite.jar`** (fallback on all platforms):
 ///   Download the RuneLite launcher JAR from GitHub and run it with a compatible
 ///   Java.  Overrides `user.home` and `HOME` to isolate RuneLite data in
-///   `~/.portalnexus/`.  This matches Bolt's behaviour on Linux.
+///   `~/.portalnexus/`.
 pub async fn launch_runelite(
+    app: &tauri::AppHandle,
     session_id: &str,
     character_id: &str,
     display_name: &str,
@@ -760,7 +886,7 @@ pub async fn launch_runelite(
     info!("Using java -jar strategy (no RuneLite.app on this platform)");
 
     // Strategy 2: java -jar fallback
-    launch_runelite_jar(session_id, character_id, display_name).await
+    launch_runelite_jar(app, session_id, character_id, display_name).await
 }
 
 /// **Strategy 1**: Launch the standalone RuneLite.app binary (macOS only).
@@ -792,10 +918,10 @@ fn launch_runelite_app(
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
         .env("JX_DISPLAY_NAME", display_name)
-        // Close stdin (matches Bolt's close(STDIN_FILENO))
+        // Close stdin so the child has no input channel back to the launcher
         .stdin(std::process::Stdio::null());
 
-    // Detach the child into its own session (matches Bolt's setsid())
+    // Detach the child into its own session so it is independent of PortalNexus
     {
         use std::os::unix::process::CommandExt;
         unsafe {
@@ -806,13 +932,19 @@ fn launch_runelite_app(
         }
     }
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         error!("Failed to launch RuneLite.app: {e}");
         format!("Failed to launch RuneLite.app: {e}")
     })?;
 
     let pid = child.id();
     info!("RuneLite.app launched (pid {pid})");
+
+    // Reap the child in a background thread to prevent zombie processes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
     Ok(format!("RuneLite launched via RuneLite.app (pid {pid})"))
 }
 
@@ -844,47 +976,56 @@ fn launch_runelite_exe(
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         error!("Failed to launch RuneLite.exe: {e}");
         format!("Failed to launch RuneLite.exe: {e}")
     })?;
 
     let pid = child.id();
     info!("RuneLite.exe launched (pid {pid})");
+
+    // Reap the child in a background thread to prevent zombie processes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
     Ok(format!("RuneLite launched via RuneLite.exe (pid {pid})"))
 }
 
 /// **Strategy 2**: Download RuneLite.jar and launch via `java -jar`.
 ///
-/// Mirrors Bolt's `LaunchRuneliteJar` in `window_launcher_posix.cxx`:
+/// Runs:
 ///   java -Duser.home={data_dir} -jar runelite.jar -J-Duser.home={data_dir}
 ///
 /// The `-J-Duser.home=X` arg is forwarded by RuneLite to the child JVM it
 /// spawns, ensuring the child also uses our data directory.
 ///
-/// Also sets `HOME={data_dir}` (matching Bolt's `setenv("HOME", ..., true)`).
+/// Also sets `HOME={data_dir}` so native libraries resolve paths correctly.
 ///
 /// If no system Java is found, automatically downloads a portable JRE 21
 /// from Eclipse Adoptium and caches it in `~/.portalnexus/jre/`.
 async fn launch_runelite_jar(
+    app: &tauri::AppHandle,
     session_id: &str,
     character_id: &str,
     display_name: &str,
 ) -> Result<String, String> {
-    let jar = ensure_runelite_jar().await?;
+    let jar = ensure_runelite_jar(app).await?;
 
     // Try to find system Java; if not found, auto-download JRE 21
+    let _ = app.emit("launch-status", "Finding Java\u{2026}");
     let java = match find_compatible_java() {
         Ok(path) => path,
         Err(e) => {
-            info!("No system Java found ({e}), downloading JRE 21…");
-            download_jre().await?
+            info!("No system Java found ({e}), downloading JRE 21\u{2026}");
+            download_jre(app).await?
         }
     };
 
-    let data_dir = game_data_dir()?;
+    let data_dir = crate::paths::data_dir()?;
     let user_home = data_dir.to_string_lossy().to_string();
 
+    let _ = app.emit("launch-status", "Launching RuneLite\u{2026}");
     info!("Launching RuneLite JAR with java={java}, user.home={user_home}");
 
     let mut cmd = Command::new(&java);
@@ -894,8 +1035,8 @@ async fn launch_runelite_jar(
         .arg("-jar")
         .arg(&jar)
         // Forward user.home override to the child JVM that RuneLite spawns.
-        // Bolt passes this as `-J-Duser.home=X` which RuneLite strips the `-J`
-        // prefix from and passes as `-Duser.home=X` to its child JVM.
+        // RuneLite strips the `-J` prefix and passes `-Duser.home=X` to its
+        // child JVM.
         .arg(format!("-J-Duser.home={user_home}"))
         // Run the client in the same JVM via reflection.  RuneLite's default
         // AUTO mode tries FORK then JVM, but JVM mode explicitly crashes when
@@ -908,21 +1049,36 @@ async fn launch_runelite_jar(
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
         .env("JX_DISPLAY_NAME", display_name)
-        // Set the working directory to our data dir (matches Bolt's chdir behaviour)
+        // Set the working directory to our data dir
         .current_dir(&data_dir)
-        // Close stdin (matches Bolt's close(STDIN_FILENO))
+        // Close stdin so the child has no input channel back to the launcher
         .stdin(std::process::Stdio::null());
 
     // Override HOME so native libraries (LWJGL, Vulkan, OpenCL dispatch)
-    // also use our data dir.  Matches Bolt's
-    // `setenv("HOME", user_home, true)` in window_launcher_posix.cxx.
-    // On Windows, Bolt does NOT override HOME or USERPROFILE — only JX_* vars.
+    // also use our data dir.
+    // On Windows, only JX_* env vars are needed — HOME/USERPROFILE are not overridden.
     #[cfg(not(target_os = "windows"))]
     cmd.env("HOME", &user_home);
 
+    // On Linux, strip GTK/GDK and AppImage env vars inherited from the
+    // Tauri process.  Without this, the Java child can trigger D-Bus
+    // activation of the PortalNexus GTK application, opening duplicate
+    // launcher windows.
+    #[cfg(target_os = "linux")]
+    {
+        let dominated_prefixes = ["GTK_", "GDK_", "WEBKIT_"];
+        let dominated_exact = ["APPIMAGE", "APPDIR", "OWD"];
+        for (key, _) in std::env::vars() {
+            if dominated_prefixes.iter().any(|p| key.starts_with(p))
+                || dominated_exact.contains(&key.as_str())
+            {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+
     // On Unix, detach the child into its own session (setsid) so it is fully
-    // independent of PortalNexus's process group.  This matches Bolt's
-    // `setsid()` call in the SETUPCHILD macro.
+    // independent of PortalNexus's process group.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -944,12 +1100,18 @@ async fn launch_runelite_jar(
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         error!("Failed to launch RuneLite: {e}");
         format!("Failed to launch RuneLite: {e}. Is Java installed?")
     })?;
 
     let pid = child.id();
     info!("RuneLite launched via java -jar (pid {pid})");
+
+    // Reap the child in a background thread to prevent zombie processes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
     Ok(format!("RuneLite launched via java -jar (pid {pid})"))
 }

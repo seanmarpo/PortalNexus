@@ -4,6 +4,7 @@
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
+const { openUrl } = window.__TAURI__.opener;
 
 // ---------------------
 // State
@@ -99,7 +100,12 @@ async function init() {
 
   // --- Listen for auth-error from Tauri backend ---
   await listen("auth-error", (event) => {
-    setStatus("Login failed: " + (event.payload || "Unknown error"));
+    setStatus(event.payload || "Unknown error");
+  });
+
+  // --- Listen for launch progress updates from backend ---
+  await listen("launch-status", (event) => {
+    setStatus(event.payload || "");
   });
 
   setStatus("Ready");
@@ -124,17 +130,14 @@ async function refreshSessions() {
   }
 
   // Validate that selectedUserId still exists
-  if (
-    selectedUserId &&
-    !sessions.find((s) => s.tokens.sub === selectedUserId)
-  ) {
+  if (selectedUserId && !sessions.find((s) => s.sub === selectedUserId)) {
     selectedUserId = null;
     selectedCharacterId = null;
   }
 
   // If nothing selected but we have sessions, pick the first one
   if (!selectedUserId && sessions.length > 0) {
-    selectedUserId = sessions[0].tokens.sub;
+    selectedUserId = sessions[0].sub;
   }
 
   // Restore saved character for the selected user
@@ -153,7 +156,7 @@ async function refreshSessions() {
 
 /** Resolve the character for a user: saved preference → first available → null */
 function resolveCharacterForUser(sub) {
-  const session = sessions.find((s) => s.tokens.sub === sub);
+  const session = sessions.find((s) => s.sub === sub);
   if (!session || session.accounts.length === 0) return null;
   const savedCharId = config.selected_characters?.[sub];
   if (
@@ -219,7 +222,7 @@ async function handleLogout(sub) {
 
 /** Launch the game with the selected account, character, and client */
 async function handleLaunch() {
-  const session = sessions.find((s) => s.tokens.sub === selectedUserId);
+  const session = sessions.find((s) => s.sub === selectedUserId);
   if (!session) {
     setStatus("No account selected");
     return;
@@ -228,7 +231,11 @@ async function handleLaunch() {
   // Resolve selected character (fall back to first)
   let charId = selectedCharacterId;
   let displayName = "";
-  if (session.accounts.length > 0) {
+  if (!charId || session.accounts.length === 0) {
+    setStatus("No character available");
+    return;
+  }
+  {
     const char =
       session.accounts.find((a) => a.account_id === charId) ||
       session.accounts[0];
@@ -247,6 +254,14 @@ async function handleLaunch() {
     });
 
     setStatus("Game launched!");
+
+    if (config.close_after_launch) {
+      // Brief delay so the user sees "Game launched!" before the window closes
+      setTimeout(async () => {
+        const { getCurrentWindow } = window.__TAURI__.window;
+        await getCurrentWindow().close();
+      }, 500);
+    }
   } catch (err) {
     console.error("Launch error:", err);
     setStatus("Launch failed: " + err);
@@ -301,8 +316,8 @@ function renderAccounts() {
 
   // --- Logged in: render compact horizontal account bar ---
   const activeSession =
-    sessions.find((s) => s.tokens.sub === selectedUserId) || sessions[0];
-  const activeSub = activeSession.tokens.sub;
+    sessions.find((s) => s.sub === selectedUserId) || sessions[0];
+  const activeSub = activeSession.sub;
   const activeUserName =
     activeSession.user.display_name ||
     activeSession.user.user_id ||
@@ -316,11 +331,11 @@ function renderAccounts() {
   if (sessions.length > 1) {
     let accountOptions = "";
     for (const session of sessions) {
-      const sub = session.tokens.sub;
+      const sub = session.sub;
       const name =
         session.user.display_name || session.user.user_id || "Jagex Account";
       const sel = sub === activeSub ? "selected" : "";
-      accountOptions += `<option value="${sub}" ${sel}>${escapeHtml(name)}</option>`;
+      accountOptions += `<option value="${escapeHtml(sub)}" ${sel}>${escapeHtml(name)}</option>`;
     }
     html += `<select class="account-bar-select" id="account-select">${accountOptions}</select>`;
   } else {
@@ -336,7 +351,7 @@ function renderAccounts() {
     let charOptions = "";
     for (const acct of activeSession.accounts) {
       const sel = acct.account_id === selectedCharacterId ? "selected" : "";
-      charOptions += `<option value="${acct.account_id}" ${sel}>${escapeHtml(acct.display_name)}</option>`;
+      charOptions += `<option value="${escapeHtml(acct.account_id)}" ${sel}>${escapeHtml(acct.display_name)}</option>`;
     }
     html += `<select class="account-bar-select" id="char-select">${charOptions}</select>`;
   } else if (activeSession.accounts.length === 1) {
@@ -352,7 +367,7 @@ function renderAccounts() {
   html += `<button class="account-bar-add" id="add-account-btn" title="Add another account">+</button>`;
 
   // Logout button
-  html += `<button class="account-bar-logout" data-sub="${activeSub}" title="Logout">✕</button>`;
+  html += `<button class="account-bar-logout" data-sub="${escapeHtml(activeSub)}" title="Logout">✕</button>`;
 
   html += `</div>`;
 
@@ -410,9 +425,12 @@ function setStatus(msg) {
 
 /** Basic HTML escaping to avoid injection from display names */
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 /** Format an RFC-2822 date string into a short human-readable form */
@@ -515,8 +533,8 @@ function renderNewsItems(items) {
   $newsGrid.querySelectorAll(".news-card").forEach((card) => {
     card.addEventListener("click", () => {
       const url = card.dataset.url;
-      if (url && url !== "#") {
-        invoke("open_url", { url });
+      if (url && url.startsWith("https://")) {
+        openUrl(url);
       }
     });
   });
@@ -546,8 +564,8 @@ function applyNewsScroll() {
   const gap = 12;
   const offset = newsScrollIndex * (cardWidth + gap);
 
-  // Use margin to shift all cards — avoids scroll/overflow entirely
-  cards[0].style.marginLeft = offset > 0 ? `-${offset}px` : "0";
+  // GPU-accelerated transform instead of marginLeft (avoids layout reflow)
+  $newsGrid.style.transform = offset > 0 ? `translateX(-${offset}px)` : "none";
 
   updateNewsArrows();
 }
@@ -613,7 +631,9 @@ async function fetchNews() {
 // PSA (Public Service Announcement)
 // ============================================================
 
-const PSA_FETCH_INTERVAL = 60_000; // re-check every 60 seconds
+const PSA_FETCH_INTERVAL = 10 * 60 * 1000; // re-check every 10 minutes
+let psaLastFetchTime = 0;
+let psaTimerId = null;
 
 /** Fetch and display the OSRS PSA banner */
 async function fetchPsa() {
@@ -631,10 +651,35 @@ async function fetchPsa() {
     console.warn("Could not fetch PSA:", err);
     $psaBanner.classList.add("hidden");
   }
-
-  // Schedule next check
-  setTimeout(fetchPsa, PSA_FETCH_INTERVAL);
+  psaLastFetchTime = Date.now();
+  schedulePsaPoll();
 }
+
+/** Schedule the next PSA poll, respecting the 10-minute interval */
+function schedulePsaPoll() {
+  if (psaTimerId !== null) {
+    clearTimeout(psaTimerId);
+    psaTimerId = null;
+  }
+  if (document.hidden) return; // Don't schedule while hidden
+  const elapsed = Date.now() - psaLastFetchTime;
+  const delay = Math.max(0, PSA_FETCH_INTERVAL - elapsed);
+  psaTimerId = setTimeout(fetchPsa, delay);
+}
+
+// Pause/resume PSA polling based on page visibility
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    // Page is hidden — cancel any pending poll
+    if (psaTimerId !== null) {
+      clearTimeout(psaTimerId);
+      psaTimerId = null;
+    }
+  } else {
+    // Page is visible again — schedule poll respecting the interval
+    schedulePsaPoll();
+  }
+});
 
 // ============================================================
 // Boot

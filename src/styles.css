@@ -46,6 +46,11 @@
     user-select: none;
 }
 
+/* Allow selecting text in the status bar so users can copy error messages. */
+#status-text {
+    user-select: text;
+}
+
 body {
     min-height: 100vh;
     overflow: hidden;
@@ -369,6 +374,7 @@ body {
 #status-text {
     font-size: 0.8rem;
     color: var(--text-muted);
+    cursor: text;
 }
 
 /* --- PSA banner --- */

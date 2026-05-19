@@ -5,14 +5,14 @@
 
 ## Project Overview
 
-PortalNexus is an open-source alternative launcher for Old School RuneScape (OSRS), built with **Tauri v2** (Rust backend + vanilla JS frontend). It is inspired by [Bolt](https://codeberg.org/Adamcake/Bolt) but reimplemented from scratch using Tauri instead of CEF (Chromium Embedded Framework).
+PortalNexus is an open-source alternative launcher for Old School RuneScape (OSRS), built with **Tauri v2** (Rust backend + vanilla JS frontend).
 
-Key differences from Bolt:
+Key characteristics:
 
-- macOS support (Bolt has none)
-- ~10 MB app vs ~150 MB+ (native WebView, no bundled Chromium)
-- Rust backend instead of C++
-- Tauri IPC instead of internal HTTP API
+- **Lightweight** — uses the native system WebView (~10 MB app, no bundled Chromium)
+- **Cross-platform** — first-class support for macOS, Linux, and Windows
+- **Rust backend** — Tauri IPC for a fast, memory-safe backend
+- **Secure by default** — OS keyring for tokens, strict CSP, file permission hardening
 
 ## Architecture
 
@@ -27,14 +27,18 @@ PortalNexus/
 │   │   ├── main.rs               # Binary entry point (calls lib::run)
 │   │   ├── lib.rs                # Tauri setup, state management, all IPC commands
 │   │   ├── auth.rs               # OAuth2 PKCE, token exchange, session/profile fetching
-│   │   ├── credentials.rs        # Load/save sessions as JSON
-│   │   ├── config.rs             # AppConfig persistence
-│   │   ├── game_manager.rs       # Java discovery, RuneLite/OSRS download & launch, game_data_dir()
+│   │   ├── credentials.rs        # Load/save sessions (JSON on disk + tokens in OS keyring)
+│   │   ├── keyring_store.rs      # Secure token storage via OS keyring (Keychain/SecretService/WinCred)
+│   │   ├── config.rs             # AppConfig persistence (with corrupt-file recovery)
+│   │   ├── game_manager.rs       # Java discovery, RuneLite/OSRS download & launch
+│   │   ├── github.rs             # GitHub Releases API client (RuneLite updates)
+│   │   ├── http.rs               # Shared reqwest HTTP client and timeout constants
 │   │   ├── jagex_env.rs          # Jagex API URL constants
-│   │   └── logging.rs            # Dual-output logging (stderr + file) with rotation
-│   ├── capabilities/default.json # Tauri permissions for main + auth windows
+│   │   ├── logging.rs            # Dual-output logging (stderr + file) with rotation
+│   │   └── paths.rs              # Data directory, permission-hardened file I/O helpers
+│   ├── capabilities/default.json # Tauri permissions (main window only; auth window has none)
 │   ├── Cargo.toml                # Rust dependencies
-│   └── tauri.conf.json           # Tauri app config
+│   └── tauri.conf.json           # Tauri app config (CSP, window settings, bundling)
 ├── package.json                  # @tauri-apps/cli as dev dependency
 └── AGENT.md                      # This file
 ```
@@ -65,22 +69,18 @@ Jagex uses a **two-step** OAuth2 flow, not a standard single-step one.
 
 **State sharing between steps:** Uses `Arc<Mutex<LoginState>>` captured by the `on_navigation` closure.
 
-### Jagex API Endpoints
+**Error handling:** The `auth_fail(handle, msg)` helper function centralises the emit-error-and-close-window pattern used throughout the `on_navigation` closure.
 
-Decoded from Bolt's base64-encoded values.
+### Jagex API Endpoints
 
 | Constant | Value |
 |---|---|
 | `ORIGIN` | `https://account.jagex.com` |
-| `ORIGIN_2FA` | `https://secure.runescape.com` |
 | `REDIRECT` | `https://secure.runescape.com/m=weblogin/launcher-redirect` |
 | `CLIENT_ID` | `com_jagex_auth_desktop_launcher` |
 | `CONSENT_CLIENT_ID` | `1fddee4e-b100-4f4e-b2b0-097f9088f9d2` |
 | `API` | `https://api.jagex.com/v1` |
 | `AUTH_API` | `https://auth.jagex.com/game-session/v1` |
-| `PROFILE_API` | `https://secure.jagex.com/rs-profile/v1` |
-| `SHIELD_URL` | `https://auth.jagex.com/shield/oauth/token` |
-| `DIRECT6_URL` | `https://jagex.akamaized.net/direct6/` |
 
 ### API Call Chain
 
@@ -94,11 +94,11 @@ After obtaining the auth code:
 
 ### Java Discovery
 
-RuneLite supports Java 11, 17, and 21. Bolt's Flatpak bundles OpenJDK 21, confirming that the older LWJGL 3.3.2 Java 21+ incompatibility has been resolved.
+RuneLite supports Java 11, 17, and 21. The older LWJGL 3.3.2 Java 21+ incompatibility has been resolved, so JRE 21 is safe to auto-download.
 
 The `find_compatible_java()` function searches in priority order:
 
-0. Previously auto-downloaded JRE in `~/.portalnexus/jre/`
+0. Previously auto-downloaded JRE in `~/.portalnexus/jre/` (integrity-verified via stored SHA-256 hash)
 1–2. Platform-specific versioned JVM paths:
    - macOS: `/usr/libexec/java_home -v {21,17,11}`
    - Linux: `/usr/lib/jvm/java-{21,17,11}-openjdk*/bin/java`
@@ -110,7 +110,7 @@ The `find_compatible_java()` function searches in priority order:
 5. Well-known paths (macOS: Homebrew, Linux: Snap + `/usr/bin`)
 6. `java` in `PATH` (`which` on Unix, `where.exe javaw.exe` on Windows)
 
-If no Java is found, `download_jre()` automatically downloads a portable JRE 21 from Eclipse Adoptium (Temurin) to `~/.portalnexus/jre/`. This is a ~45 MB one-time download, cached for subsequent launches. On Windows, the download is a `.zip` extracted via the built-in `tar.exe`; on Unix, it's a `.tar.gz`. Essential for immutable distros (Bazzite, SteamOS) and Windows machines without a system Java.
+If no Java is found, `download_jre()` automatically downloads a portable JRE 21 from Eclipse Adoptium (Temurin) to `~/.portalnexus/jre/`. This is a ~45 MB one-time download, streamed to disk with incremental SHA-256 verification against the Adoptium-provided checksum. On Windows, the download is a `.zip` extracted via the built-in `tar.exe`; on Unix, it's a `.tar.gz`. Essential for immutable distros (Bazzite, SteamOS) and Windows machines without a system Java.
 
 ### RuneLite Launch Strategies
 
@@ -120,7 +120,7 @@ If no Java is found, `download_jre()` automatically downloads a portable JRE 21 
 - The `.app` is a native Mach-O binary that bundles JRE 17 and uses `-Drunelite.launcher.nojvm=true` (client runs in-process, no child JVM).
 - Only `JX_*` env vars are set — no arguments, no `user.home` override.
 - Child process is detached via `setsid()`.
-- This matches the official Jagex Launcher behavior (confirmed via its logs).
+- This matches the official Jagex Launcher behavior.
 
 **Strategy 1b — Installed RuneLite.exe** (Windows only, preferred):
 
@@ -136,10 +136,22 @@ If no Java is found, `download_jre()` automatically downloads a portable JRE 21 
 
 - Environment: `HOME={game_data_dir}` (Unix only), `JX_SESSION_ID`, `JX_CHARACTER_ID`, `JX_DISPLAY_NAME`.
 - `--launch-mode=REFLECT` runs the client in the same JVM via reflection (no child JVM).
-- `HOME` is set on Unix (matching Bolt's `setenv("HOME", user_home, true)`).
-- Stdin is closed (matching Bolt's `close(STDIN_FILENO)`).
+- `HOME` is overridden on Unix so native libraries (LWJGL, Vulkan, etc.) resolve paths within our data directory. On Windows, only `JX_*` env vars are set — `HOME`/`USERPROFILE` are not overridden.
+- Stdin is closed so the child has no input channel back to the launcher.
 - Child process is detached via `setsid()` on Unix, `CREATE_NEW_PROCESS_GROUP` on Windows.
 - On Linux, GTK/D-Bus env vars are stripped to prevent the child from triggering D-Bus activation of the PortalNexus window.
+
+### Download Integrity
+
+All downloaded files (JRE archive, RuneLite JAR) are streamed to disk with incremental SHA-256 verification:
+
+1. Response body is read chunk-by-chunk; each chunk is fed into a `Sha256` hasher and written to a temp file.
+2. After download completes, the computed hash is compared against the upstream-provided checksum (Adoptium API for JRE, GitHub digest for RuneLite).
+3. On mismatch, the temp file is deleted and an error is returned.
+4. On success, the temp file is atomically renamed into place.
+5. The verified hash is stored in a companion `.sha256` file for local integrity checks on subsequent launches.
+
+Download URLs are validated to use HTTPS before any request is made.
 
 ### Data Storage
 
@@ -149,15 +161,31 @@ This path is consistent across all platforms (macOS, Linux, Windows).
 
 Contents:
 
-- `credentials.json` — persisted sessions (tokens, user, accounts)
-- `config.json` — app settings
+- `credentials.json` — persisted sessions (user, accounts, session metadata; **tokens are NOT stored here** when keyring is available)
+- `config.json` — app settings (falls back to defaults and overwrites if corrupt)
 - `logs/` — log files (`portalnexus.log`, rotated at 5 MB)
 - `jre/` — auto-downloaded JRE 21 from Adoptium (if no system Java found)
 - `runelite.jar` — cached RuneLite launcher JAR
 - `runelite_asset_id.txt` — GitHub asset ID for update checking
 - `.runelite/` — RuneLite's own data (created by RuneLite when `user.home` points here)
 
+**Sensitive tokens** (`access_token`, `id_token`, `refresh_token`) are stored in the OS keyring:
+- macOS: Keychain Services (`com.portalnexus.launcher` service entries)
+- Linux: D-Bus Secret Service (GNOME Keyring, KWallet, etc.)
+- Windows: Credential Manager
+
+If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon), tokens fall back to being stored in `credentials.json` in the legacy format.
+
 When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite stores its data in the user's real `~/.runelite/` directory (no `user.home` override needed).
+
+### Security Model
+
+- **Token isolation:** The `FrontendSession` struct strips `access_token`, `id_token`, and `refresh_token` before sending session data across the IPC boundary. The frontend only receives non-secret identifiers.
+- **Auth window sandboxing:** The `capabilities/default.json` grants IPC permissions only to the `"main"` window. The auth window has no IPC access — Jagex's login page cannot invoke Tauri commands.
+- **File permissions:** All files are created with `0o600` and directories with `0o700` on Unix (owner-only). See `paths.rs`.
+- **CSP:** The main window enforces `default-src 'self'; img-src 'self' https://cdn.runescape.com; script-src 'self'; base-uri 'self'`.
+- **HTTPS enforcement:** Download URLs and external links (news articles) are validated to use HTTPS before use.
+- **PKCE + nonce:** Login uses PKCE with S256 challenges; consent uses a cryptographically random nonce validated against the returned `id_token`.
 
 ## Data Structures
 
@@ -177,7 +205,8 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 ```
 {
   selected_user_id: Option<String>,
-  close_after_launch: bool
+  close_after_launch: bool,
+  selected_characters: HashMap<String, String>   // user sub → last-selected character account_id
 }
 ```
 
@@ -188,11 +217,13 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 | Command | Description |
 |---|---|
 | `start_login` | Opens auth WebView window, handles two-step OAuth2 flow |
-| `get_sessions` | Returns all persisted sessions from memory |
-| `logout(sub)` | Removes a session by user ID |
-| `launch_runelite(sessionId, characterId, displayName)` | Downloads + launches RuneLite |
+| `get_sessions` | Returns all persisted sessions (tokens stripped) |
+| `logout(sub)` | Removes a session by user ID, cleans up keyring |
+| `launch_runelite(sessionId, characterId, displayName)` | Validates session, downloads if needed, launches RuneLite |
 | `fetch_news` | Fetches OSRS news RSS feed, returns raw XML string |
 | `fetch_psa` | Fetches OSRS PSA JSON, returns raw JSON string |
+| `check_jre_update` | Checks Adoptium API for a newer JRE version |
+| `update_jre` | Downloads and installs the latest JRE from Adoptium |
 | `get_config` | Returns app configuration |
 | `save_config(config)` | Saves app configuration |
 
@@ -202,6 +233,7 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 |---|---|---|
 | `auth-success` | `()` | Login completed; frontend should call `get_sessions()` |
 | `auth-error` | `String` | Login failed with error message |
+| `launch-status` | `String` | Progress update during launch (e.g., "Downloading Java Runtime…") |
 
 ## Rust Dependencies
 
@@ -210,15 +242,21 @@ tauri = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.13", features = ["native-tls", "json", "form", "http2", "charset", "system-proxy"] }
 base64 = "0.22"
-sha2 = "0.10"
-rand = "0.8"
+sha2 = "0.11"
+getrandom = "0.3"
 url = "2"
 dirs = "6"
 log = "0.4"
 fern = "0.7"
-humantime = "2"
+keyring-core = "1.0"
+
+# Platform-specific:
+# Unix: libc = "0.2"
+# macOS: apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+# Linux: dbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
+# Windows: windows-native-keyring-store = "1.0"
 ```
 
 ## Known Issues
@@ -229,29 +267,13 @@ humantime = "2"
 
 3. **RuneLite not installed** — If the standalone RuneLite.app (macOS) or RuneLite.exe (Windows) is not found, the launcher falls back to `java -jar`. If no system Java is found, JRE 21 is auto-downloaded from Adoptium.
 
-## Reference: Bolt Source Code
-
-Bolt repository: https://codeberg.org/Adamcake/Bolt
-GitHub mirror (archived): https://github.com/Adamcake/Bolt
-
-Key source files referenced during implementation:
-
-- `app/src/lib/Services/AuthService.ts` — OAuth2 PKCE flow
-- `app/src/lib/Services/BoltService.ts` — session management
-- `app/src/lib/Services/UserService.ts` — user profile/accounts API
-- `app/src/lib/Util/Functions.ts` — game client download & launch logic
-- `app/src/AuthApp.svelte` — two-step auth popup logic
-- `app/src/lib/State/Bolt.ts` — environment config
-- `src/browser/app.cxx` — base64-encoded Jagex API URLs (the `Execute` function)
-- `src/browser/window_launcher.cxx` — internal API routing, URL building
-- `src/browser/window_launcher_posix.cxx` — game launching (fork+exec), Java discovery (Unix)
-- `src/browser/window_launcher_win.cxx` — game launching (CreateProcess), Java discovery (Windows)
-- `app/README.md` — documents the internal API between frontend and backend
-
 ## Lessons Learned
 
-- **Java 21 works with RuneLite.** Bolt's Flatpak bundles OpenJDK 21, confirming the older LWJGL 3.3.2 incompatibility has been resolved. JRE 21 is auto-downloaded when no system Java is available.
-- **Child process detachment is critical.** On Linux, without `setsid()` and stripping GTK/D-Bus env vars, RuneLite's process can trigger D-Bus activation of the PortalNexus GTK app, opening duplicate windows. On Windows, `CREATE_NEW_PROCESS_GROUP` is used for process independence. Bolt handles this via `fork()` + `setsid()` in the SETUPCHILD macro (Unix) and `CreateProcessW` flags (Windows).
+- **Java 21 works with RuneLite.** The older LWJGL 3.3.2 incompatibility has been resolved. JRE 21 is auto-downloaded when no system Java is available.
+- **Child process detachment is critical.** On Linux, without `setsid()` and stripping GTK/D-Bus env vars, RuneLite's process can trigger D-Bus activation of the PortalNexus GTK app, opening duplicate windows. On Windows, `CREATE_NEW_PROCESS_GROUP` is used for process independence.
 - **`--launch-mode=REFLECT`** tells RuneLite to load the client in the same JVM via reflection instead of spawning a child JVM. This simplifies process management and avoids a second process inheriting problematic environment variables.
-- **The official Jagex Launcher does not use `java -jar`.** On macOS, it detects the standalone RuneLite.app in `/Applications/` and launches the native binary directly. On Windows, it launches RuneLite.exe from `%LOCALAPPDATA%`. Confirmed via Jagex Launcher logs.
-- **Windows uses `javaw.exe` instead of `java`.** The `javaw.exe` binary doesn't open a console window, matching Bolt's behavior.
+- **The official Jagex Launcher does not use `java -jar`.** On macOS, it detects the standalone RuneLite.app in `/Applications/` and launches the native binary directly. On Windows, it launches RuneLite.exe from `%LOCALAPPDATA%`.
+- **Windows uses `javaw.exe` instead of `java`.** The `javaw.exe` binary doesn't open a console window.
+- **Streaming downloads with incremental hashing** avoids holding large files (~45 MB JRE, ~12 MB RuneLite JAR) entirely in memory. Chunks are written to a temp file and hashed on the fly, then atomically moved into place after verification.
+- **Corrupt config files should not block startup.** If `config.json` is malformed, the app falls back to defaults and overwrites the corrupt file.
+- **PSA polling should be visibility-aware.** Polling Jagex's PSA endpoint every 10 minutes is wasteful when the launcher window is hidden. The `visibilitychange` event is used to pause/resume polling, with the last fetch timestamp tracked to respect the interval on resume.

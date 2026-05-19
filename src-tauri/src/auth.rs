@@ -2,10 +2,9 @@ use crate::jagex_env;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use log::{error, info};
-use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +49,30 @@ pub struct Session {
     pub session_id: String,
 }
 
+/// A session as persisted to disk (without sensitive tokens).
+/// Tokens are stored separately in the OS keyring.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub user: User,
+    pub accounts: Vec<Account>,
+    /// User's unique ID, used to look up tokens in the keyring.
+    pub sub: String,
+    pub session_id: String,
+}
+
+impl StoredSession {
+    /// Create a `StoredSession` from a full `Session`, extracting the `sub`
+    /// from tokens so it can be used as the keyring lookup key.
+    pub fn from_session(session: &Session) -> Self {
+        Self {
+            user: session.user.clone(),
+            accounts: session.accounts.clone(),
+            sub: session.tokens.sub.clone(),
+            session_id: session.session_id.clone(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Login state shared between the two auth steps
 // ---------------------------------------------------------------------------
@@ -78,14 +101,12 @@ impl LoginState {
 
 const PKCE_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-/// Generate a random code_verifier string of `len` characters (default 43).
+/// Generate a random code_verifier string of 43 characters.
 pub fn generate_code_verifier() -> String {
-    let mut rng = rand::rng();
-    (0..43)
-        .map(|_| {
-            let idx = rng.random_range(0..PKCE_CHARSET.len());
-            PKCE_CHARSET[idx] as char
-        })
+    let mut buf = [0u8; 43];
+    getrandom::fill(&mut buf).expect("getrandom failed");
+    buf.iter()
+        .map(|b| PKCE_CHARSET[*b as usize % PKCE_CHARSET.len()] as char)
         .collect()
 }
 
@@ -97,9 +118,9 @@ pub fn code_challenge(verifier: &str) -> String {
 
 /// Generate a short random state value.
 pub fn random_state() -> String {
-    let mut rng = rand::rng();
-    let bytes: Vec<u8> = (0..16).map(|_| rng.random()).collect();
-    URL_SAFE_NO_PAD.encode(&bytes)
+    let mut buf = [0u8; 16];
+    getrandom::fill(&mut buf).expect("getrandom failed");
+    URL_SAFE_NO_PAD.encode(&buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -192,17 +213,16 @@ pub fn now_millis() -> u64 {
 
 /// Exchange an authorization code for tokens (step 3-4 of the auth flow).
 pub async fn exchange_code(code: &str, code_verifier: &str) -> Result<AuthTokens, String> {
-    let client = reqwest::Client::new();
-    let params: HashMap<&str, &str> = HashMap::from([
+    let params = [
         ("grant_type", "authorization_code"),
         ("client_id", jagex_env::CLIENT_ID),
         ("code", code),
         ("code_verifier", code_verifier),
         ("redirect_uri", jagex_env::REDIRECT),
-    ]);
+    ];
 
     info!("Exchanging auth code for tokens…");
-    let resp = client
+    let resp = crate::http::CLIENT
         .post(format!("{}/oauth2/token", jagex_env::ORIGIN))
         .form(&params)
         .send()
@@ -245,15 +265,14 @@ pub async fn exchange_code(code: &str, code_verifier: &str) -> Result<AuthTokens
 
 /// Refresh an expired token set.
 pub async fn refresh_tokens(refresh_token: &str) -> Result<AuthTokens, String> {
-    let client = reqwest::Client::new();
-    let params: HashMap<&str, &str> = HashMap::from([
+    let params = [
         ("grant_type", "refresh_token"),
         ("client_id", jagex_env::CLIENT_ID),
         ("refresh_token", refresh_token),
-    ]);
+    ];
 
     info!("Refreshing tokens…");
-    let resp = client
+    let resp = crate::http::CLIENT
         .post(format!("{}/oauth2/token", jagex_env::ORIGIN))
         .form(&params)
         .send()
@@ -295,8 +314,6 @@ pub async fn refresh_tokens(refresh_token: &str) -> Result<AuthTokens, String> {
 
 /// Obtain a game-session ID by posting the id_token to the auth API.
 pub async fn get_session_id(id_token: &str) -> Result<String, String> {
-    let client = reqwest::Client::new();
-
     #[derive(Serialize)]
     struct Body<'a> {
         #[serde(rename = "idToken")]
@@ -310,7 +327,7 @@ pub async fn get_session_id(id_token: &str) -> Result<String, String> {
     }
 
     info!("Requesting game session ID…");
-    let resp = client
+    let resp = crate::http::CLIENT
         .post(format!("{}/sessions", jagex_env::AUTH_API))
         .json(&Body { id_token })
         .send()
@@ -333,10 +350,8 @@ pub async fn get_session_id(id_token: &str) -> Result<String, String> {
 
 /// Fetch the user's display name from the Jagex user API.
 pub async fn get_user_display_name(sub: &str, access_token: &str) -> Result<User, String> {
-    let client = reqwest::Client::new();
-
     info!("Fetching user display name for sub={sub}…");
-    let resp = client
+    let resp = crate::http::CLIENT
         .get(format!("{}/users/{sub}/displayName", jagex_env::API))
         .header("Authorization", format!("Bearer {access_token}"))
         .send()
@@ -389,10 +404,8 @@ pub async fn get_user_display_name(sub: &str, access_token: &str) -> Result<User
 
 /// Fetch the list of game accounts associated with a game session.
 pub async fn get_accounts(session_id: &str) -> Result<Vec<Account>, String> {
-    let client = reqwest::Client::new();
-
     info!("Fetching game accounts…");
-    let resp = client
+    let resp = crate::http::CLIENT
         .get(format!("{}/accounts", jagex_env::AUTH_API))
         .header("Authorization", format!("Bearer {session_id}"))
         .send()

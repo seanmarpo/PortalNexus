@@ -4,7 +4,7 @@
 
 # PortalNexus
 
-An open-source alternative launcher for Old School RuneScape (OSRS) via [RuneLite](https://runelite.net/), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt), but reimplemented from scratch using Tauri instead of CEF.
+An open-source alternative launcher for Old School RuneScape (OSRS) via [RuneLite](https://runelite.net/), built with [Tauri v2](https://tauri.app/) (Rust backend + vanilla JS frontend). Inspired by [Bolt](https://codeberg.org/Adamcake/Bolt).
 
 ## Why PortalNexus?
 
@@ -17,15 +17,59 @@ An open-source alternative launcher for Old School RuneScape (OSRS) via [RuneLit
 
 - Jagex Account login via OAuth2 PKCE (two-step flow handled automatically)
 - Multi-account support with character selection
-- Session persistence and automatic token refresh on startup
+- Session persistence with secure OS keyring storage and automatic token refresh on startup
 - RuneLite download and launch (RuneLite.app on macOS, RuneLite.exe on Windows, java -jar fallback on all platforms)
 - Automatic JRE 21 download if no system Java is found
 - JRE update checking via Adoptium API
-- SHA-256 integrity verification for downloaded JRE and RuneLite files
+- SHA-256 integrity verification for all downloaded files (JRE archives, RuneLite JAR)
+- Streaming downloads with incremental checksum validation
 - OSRS news feed with thumbnail cards (6-hour cache)
-- PSA banner for maintenance/downtime messages
-- Dark-themed UI with arrow-key navigable news carousel
+- PSA banner for maintenance/downtime messages (visibility-aware polling)
+- Dark-themed UI with GPU-accelerated, arrow-key navigable news carousel
 - Configurable "close after launch" behavior
+
+## Security
+
+PortalNexus takes security seriously. Below is an overview of the measures in place to protect your credentials and data.
+
+### Credential Storage
+
+- **OS keyring for tokens.** OAuth2 tokens (`access_token`, `id_token`, `refresh_token`) are stored in your operating system's native credential store — macOS Keychain, Windows Credential Manager, or Linux Secret Service (GNOME Keyring / KWallet). Tokens are never written to disk in plaintext when a keyring is available.
+- **Graceful fallback.** If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon), tokens fall back to the on-disk `credentials.json` file. The file is created with restrictive permissions (see below).
+- **Automatic migration.** Sessions saved in the legacy format (tokens in JSON) are automatically migrated to the keyring on first load.
+
+### Token Isolation
+
+- **Tokens never reach the frontend.** The Rust backend strips sensitive tokens before sending session data to the WebView. The frontend only receives non-secret identifiers needed for the UI.
+- **Auth window sandboxed.** The OAuth2 login window has no IPC capabilities — Jagex's login page cannot invoke any Tauri commands or access app state.
+
+### Download Integrity
+
+- **Streaming SHA-256 verification.** Both the JRE archive and RuneLite JAR are downloaded as a stream, with SHA-256 computed incrementally during the download. The checksum is verified against the upstream-provided digest before the file is moved into place.
+- **Local integrity checks.** On subsequent launches, cached files are re-verified against stored SHA-256 hashes. If a hash mismatch is detected (corruption, partial write), the file is automatically re-downloaded.
+- **HTTPS-only downloads.** The app explicitly rejects any download URL that does not use HTTPS.
+- **HTTPS-only external links.** News article links from the RSS feed are only opened in the system browser if they use HTTPS.
+
+### File System Hardening
+
+- **Restrictive directory permissions.** The `~/.portalnexus/` data directory is created with mode `0700` on Unix (owner-only access).
+- **Restrictive file permissions.** All files (credentials, config, logs, hashes) are created with mode `0600` on Unix (owner-only read/write).
+- **Windows.** Default ACLs inherited from the user's home directory are used, which are typically user-only.
+
+### Content Security Policy
+
+- The main window enforces a strict CSP: `default-src 'self'`, `script-src 'self'`, `img-src 'self' https://cdn.runescape.com`, `base-uri 'self'`. No inline scripts, no external script sources, no data URIs.
+
+### Process Isolation
+
+- **Child process detachment.** Launched game clients are fully detached from PortalNexus (`setsid()` on Unix, `CREATE_NEW_PROCESS_GROUP` on Windows) so the launcher can be closed independently.
+- **Stdin closed.** Game client stdin is closed to prevent any interaction channel back to the launcher.
+- **Environment sanitized.** On Linux, GTK/GDK and AppImage environment variables are stripped from the child process to prevent D-Bus activation of duplicate launcher windows.
+
+### OAuth2
+
+- **PKCE (S256).** The login flow uses Proof Key for Code Exchange with SHA-256 challenges, preventing authorization code interception.
+- **Nonce validation.** The consent step's `id_token` is validated against a cryptographically random nonce to prevent replay attacks.
 
 ## Privacy
 
@@ -74,11 +118,24 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project 
 
 ## Data Location
 
-All PortalNexus data is stored in `~/.portalnexus/` on every platform. This includes saved sessions, app configuration, logs, the auto-downloaded JRE, and cached RuneLite files. To completely remove PortalNexus data from your system, uninstall the app and delete this directory.
+All PortalNexus data is stored in `~/.portalnexus/` on every platform. This includes saved sessions, app configuration, logs, the auto-downloaded JRE, and cached RuneLite files.
 
-## Disclaimer
+Sensitive OAuth2 tokens are stored separately in the OS keyring (macOS Keychain, Windows Credential Manager, Linux Secret Service) under the service name `com.portalnexus.launcher`.
+
+To completely remove PortalNexus data from your system:
+1. Uninstall the app.
+2. Delete `~/.portalnexus/`.
+3. Remove keyring entries for `com.portalnexus.launcher` (optional — these are harmless without the app).
+
+## Disclaimers
+
+### No Affiliation with Jagex
 
 PortalNexus is an unofficial third-party project. It is not affiliated with Jagex or any of the games it interacts with. It does not modify or automate gameplay. It downloads and runs unmodified game clients.
+
+### AI Generated Code
+
+PortalNexus was developed using AI-assisted tools. You are welcome and encouraged to review the codebase for transparency.
 
 ## License
 

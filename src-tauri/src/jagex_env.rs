@@ -1,5 +1,4 @@
 /// Jagex API environment constants.
-/// These mirror the values used by the Bolt open-source launcher.
 
 /// Primary Jagex account origin (OAuth2 endpoints).
 pub const ORIGIN: &str = "https://account.jagex.com";
