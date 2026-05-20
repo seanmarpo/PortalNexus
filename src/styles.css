@@ -222,7 +222,6 @@ body {
     padding: 6px 8px;
     font-size: 0.82rem;
     font-family: inherit;
-    background: var(--bg-secondary);
     color: var(--text-primary);
     border: 1px solid var(--border-card);
     border-radius: var(--radius);
@@ -232,9 +231,9 @@ body {
     -webkit-appearance: none;
     appearance: none;
     line-height: 1.2;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23a0a8b8' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 6px center;
+    background: var(--bg-secondary)
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23a0a8b8' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E")
+        no-repeat right 6px center;
     padding-right: 22px;
 }
 
