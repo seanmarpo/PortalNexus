@@ -645,6 +645,7 @@ fn open_url_platform(url: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn open_url_platform(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
     // Try multiple openers.  xdg-open can fail in AppImage or immutable-distro
     // environments (e.g. missing qtpaths, broken MIME database).  Falling back
     // to gio covers GNOME-based desktops where xdg-open may be misconfigured.
@@ -659,10 +660,36 @@ fn open_url_platform(url: &str) -> Result<(), String> {
             .spawn()
         {
             Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(());
+                // Wait briefly to see if the command exits with an error.
+                // xdg-open and gio typically exit quickly after delegating to a
+                // browser.  If the process is still running after the deadline
+                // we assume it succeeded (some implementations block until the
+                // browser closes).
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => return Ok(()),
+                        Ok(Some(status)) => {
+                            last_err = format!("{cmd} exited with {status}");
+                            break; // try next strategy
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                // Still running — most likely working. Reap in
+                                // the background so we don't leak a zombie.
+                                std::thread::spawn(move || {
+                                    let _ = child.wait();
+                                });
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            last_err = format!("{cmd}: {e}");
+                            break;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 last_err = format!("{cmd}: {e}");
