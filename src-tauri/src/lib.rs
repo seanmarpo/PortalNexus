@@ -652,13 +652,39 @@ fn open_url_platform(url: &str) -> Result<(), String> {
     let strategies: &[(&str, &[&str])] = &[("gio", &["open", url]), ("xdg-open", &[url])];
     let mut last_err = String::new();
     for (cmd, args) in strategies {
-        match Command::new(cmd)
+        let mut command = Command::new(cmd);
+        command
             .args(*args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+
+        // When running inside an AppImage, the runtime modifies
+        // LD_LIBRARY_PATH, GIO_MODULE_DIR, and other env vars to point at
+        // bundled libraries.  System tools like `gio` and `xdg-open` break
+        // when they load the wrong libraries.  Restore the pre-AppImage
+        // environment so the opener works against system libs.
+        if std::env::var_os("APPIMAGE").is_some() {
+            // Restore original LD_LIBRARY_PATH (AppImage saves it).
+            match std::env::var_os("LD_LIBRARY_PATH_ORIG") {
+                Some(orig) => {
+                    command.env("LD_LIBRARY_PATH", orig);
+                }
+                None => {
+                    command.env_remove("LD_LIBRARY_PATH");
+                }
+            }
+            command.env_remove("GIO_MODULE_DIR");
+            command.env_remove("APPIMAGE");
+            command.env_remove("APPDIR");
+            command.env_remove("OWD");
+            // Restore original PATH if AppImage modified it.
+            if let Some(orig) = std::env::var_os("PATH_ORIG") {
+                command.env("PATH", orig);
+            }
+        }
+
+        match command.spawn() {
             Ok(mut child) => {
                 // Wait briefly to see if the command exits with an error.
                 // xdg-open and gio typically exit quickly after delegating to a

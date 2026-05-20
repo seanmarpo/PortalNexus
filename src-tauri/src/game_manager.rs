@@ -1063,7 +1063,9 @@ async fn launch_runelite_jar(
     // On Linux, strip GTK/GDK and AppImage env vars inherited from the
     // Tauri process.  Without this, the Java child can trigger D-Bus
     // activation of the PortalNexus GTK application, opening duplicate
-    // launcher windows.
+    // launcher windows.  We also restore the original LD_LIBRARY_PATH
+    // so that system tools (xdg-open, xdg-mime) called by RuneLite/Java
+    // load the correct system libraries instead of AppImage-bundled ones.
     #[cfg(target_os = "linux")]
     {
         let dominated_prefixes = ["GTK_", "GDK_", "WEBKIT_"];
@@ -1073,6 +1075,17 @@ async fn launch_runelite_jar(
                 || dominated_exact.contains(&key.as_str())
             {
                 cmd.env_remove(&key);
+            }
+        }
+        // Restore original LD_LIBRARY_PATH if it was modified by AppImage.
+        if std::env::var_os("APPIMAGE").is_some() {
+            match std::env::var_os("LD_LIBRARY_PATH_ORIG") {
+                Some(orig) => {
+                    cmd.env("LD_LIBRARY_PATH", orig);
+                }
+                None => {
+                    cmd.env_remove("LD_LIBRARY_PATH");
+                }
             }
         }
     }
