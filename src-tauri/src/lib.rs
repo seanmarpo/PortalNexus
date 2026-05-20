@@ -604,6 +604,94 @@ async fn save_config(config: AppConfig) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// URL opening
+// ---------------------------------------------------------------------------
+
+/// Open an HTTPS URL in the user's default browser.
+///
+/// We use direct process spawning rather than `tauri-plugin-opener` because
+/// the plugin delegates to the `open` crate, which captures stderr and checks
+/// exit codes.  On Linux, `xdg-open` can print spurious warnings (e.g.
+/// "xdg-mime: qtpaths not found") and return non-zero even when the URL was
+/// opened successfully, causing the plugin to report an error.
+///
+/// By spawning the opener ourselves with stderr suppressed, we avoid surfacing
+/// harmless system warnings to the user.
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only HTTPS URLs are supported".into());
+    }
+    open_url_platform(&url)
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_platform(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {e}"))?;
+    // Reap in background to avoid zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_url_platform(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    // Try multiple openers.  xdg-open can fail in AppImage or immutable-distro
+    // environments (e.g. missing qtpaths, broken MIME database).  Falling back
+    // to gio covers GNOME-based desktops where xdg-open may be misconfigured.
+    let strategies: &[(&str, &[&str])] = &[("xdg-open", &[url]), ("gio", &["open", url])];
+    let mut last_err = String::new();
+    for (cmd, args) in strategies {
+        match Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = format!("{cmd}: {e}");
+            }
+        }
+    }
+    Err(format!("Could not open URL: {last_err}"))
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_platform(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    // `rundll32 url.dll,FileProtocolHandler <url>` is the standard way to
+    // open a URL on Windows without going through `cmd /c start` which has
+    // shell-escaping pitfalls.
+    let mut child = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Token refresh on startup
 // ---------------------------------------------------------------------------
 
@@ -770,7 +858,6 @@ pub fn run() {
     });
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .manage(AuthState {
             code_verifier: Mutex::new(None),
             sessions: Mutex::new(initial_sessions),
@@ -795,6 +882,7 @@ pub fn run() {
             fetch_psa,
             get_config,
             save_config,
+            open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PortalNexus")

@@ -4,7 +4,6 @@
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const { openUrl } = window.__TAURI__.opener;
 
 // ---------------------
 // State
@@ -534,7 +533,9 @@ function renderNewsItems(items) {
     card.addEventListener("click", () => {
       const url = card.dataset.url;
       if (url && url.startsWith("https://")) {
-        openUrl(url);
+        invoke("open_url", { url }).catch((e) =>
+          console.warn("Failed to open URL:", e),
+        );
       }
     });
   });
@@ -564,8 +565,10 @@ function applyNewsScroll() {
   const gap = 12;
   const offset = newsScrollIndex * (cardWidth + gap);
 
-  // GPU-accelerated transform instead of marginLeft (avoids layout reflow)
-  $newsGrid.style.transform = offset > 0 ? `translateX(-${offset}px)` : "none";
+  // Shift cards inside the grid by applying negative margin to the first card.
+  // We cannot use translateX on $newsGrid itself because its overflow:hidden
+  // clip boundary would move with it, hiding content instead of revealing it.
+  cards[0].style.marginLeft = offset > 0 ? `-${offset}px` : "0";
 
   updateNewsArrows();
 }

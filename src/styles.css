@@ -279,6 +279,7 @@ body {
     cursor: pointer;
     flex-shrink: 0;
     font-family: inherit;
+    margin-left: auto;
     transition:
         border-color 0.15s,
         color 0.15s;

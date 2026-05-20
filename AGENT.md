@@ -226,6 +226,7 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 | `update_jre` | Downloads and installs the latest JRE from Adoptium |
 | `get_config` | Returns app configuration |
 | `save_config(config)` | Saves app configuration |
+| `open_url(url)` | Opens an HTTPS URL in the default browser (direct process spawn, no plugin) |
 
 ### Events (backend → frontend)
 
@@ -239,7 +240,6 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 
 ```toml
 tauri = "2"
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", features = ["native-tls", "json", "form", "http2", "charset", "system-proxy"] }
