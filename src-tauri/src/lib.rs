@@ -646,10 +646,10 @@ fn open_url_platform(url: &str) -> Result<(), String> {
 fn open_url_platform(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    // Try multiple openers.  xdg-open can fail in AppImage or immutable-distro
-    // environments (e.g. missing qtpaths, broken MIME database).  Falling back
-    // to gio covers GNOME-based desktops where xdg-open may be misconfigured.
-    let strategies: &[(&str, &[&str])] = &[("xdg-open", &[url]), ("gio", &["open", url])];
+    // Prefer `gio open` — GLib/GIO is always present because Tauri depends on
+    // WebKitGTK which pulls in GTK/GLib.  Fall back to xdg-open for the rare
+    // case where gio is somehow unavailable.
+    let strategies: &[(&str, &[&str])] = &[("gio", &["open", url]), ("xdg-open", &[url])];
     let mut last_err = String::new();
     for (cmd, args) in strategies {
         match Command::new(cmd)
