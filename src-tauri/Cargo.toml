@@ -1,6 +1,6 @@
 [package]
 name = "portal-nexus"
-version = "0.3.5"
+version = "0.3.6"
 description = "An open-source alternative launcher for Jagex games"
 authors = ["PortalNexus Contributors"]
 edition = "2021"
