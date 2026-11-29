@@ -166,7 +166,6 @@ Contents:
 - `logs/` — log files (`portalnexus.log`, rotated at 5 MB)
 - `jre/` — auto-downloaded JRE 21 from Adoptium (if no system Java found)
 - `runelite.jar` — cached RuneLite launcher JAR
-- `runelite_asset_id.txt` — GitHub asset ID for update checking
 - `.runelite/` — RuneLite's own data (created by RuneLite when `user.home` points here)
 
 **Sensitive tokens** (`access_token`, `id_token`, `refresh_token`) are stored in the OS keyring:
@@ -174,17 +173,30 @@ Contents:
 - Linux: D-Bus Secret Service (GNOME Keyring, KWallet, etc.)
 - Windows: Credential Manager
 
-If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon), tokens fall back to being stored in `credentials.json` in the legacy format.
+Keyring layout (see `keyring_store.rs` module docs for details):
+- **macOS / Linux:** one entry `{sub}` holding the token set as JSON (one entry keeps Keychain prompts to a minimum).
+- **Windows:** Credential Manager caps entries at 2560 *bytes* and stores passwords as UTF-16 (1280 chars), which is less than a JWT. The JSON blob is split into ≤2048-byte raw-secret chunks `{sub}.c{gen}.{i}` plus a `{sub}.manifest` entry (`"{gen}:{count}"`). Writes alternate between generation 0 and 1 and switch the manifest last, so an interrupted save keeps the previous tokens.
+- Legacy formats (single entry on Windows, per-field split entries) are read and migrated automatically.
+
+If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon) or a keyring write fails, that session's tokens are stored inline in `credentials.json` instead. The file may mix inline records and token-less records (tokens in keyring). This fallback is never silent:
+- It is logged once per change (`warn` when tokens move to the file, `info` when they move back), with the reason and an OS-specific hint.
+- The UI shows a warning banner (`get_credential_storage_status`), with a Retry button (`retry_secure_storage`).
+- Every save re-tries keyring initialisation and re-writes file-stored tokens to the keyring, so the fallback heals itself once the keyring works.
+
+Data is only deleted when it is definitively dead:
+- A token refresh failure removes a session only if Jagex rejects the refresh token (HTTP 400/401). Network errors, timeouts and 5xx responses keep the session.
+- A keyring read removes entries only if they are missing or corrupt. Access errors (locked keychain, denied prompt, D-Bus timeout) keep the record in `credentials.json`; the UI warns that the account couldn't be read, and Retry (or the next launch) tries again.
 
 When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite stores its data in the user's real `~/.runelite/` directory (no `user.home` override needed).
 
 ### Security Model
 
-- **Token isolation:** The `FrontendSession` struct strips `access_token`, `id_token`, and `refresh_token` before sending session data across the IPC boundary. The frontend only receives non-secret identifiers.
-- **Auth window sandboxing:** The `capabilities/default.json` grants IPC permissions only to the `"main"` window. The auth window has no IPC access — Jagex's login page cannot invoke Tauri commands.
+- **Credential isolation:** The `FrontendSession` struct strips `access_token`, `id_token`, `refresh_token` *and* the game `session_id` before sending session data across the IPC boundary. The frontend only receives non-secret identifiers; `launch_runelite(sub, characterId)` looks the session up in the backend and checks the character belongs to it.
+- **Command permissions:** `build.rs` declares every app command in an app manifest, so Tauri enforces capabilities for app commands too. `capabilities/default.json` grants the `"main"` window exactly the commands and core permissions it uses. **When adding a command, add it to `build.rs` (`COMMANDS`) and to `capabilities/default.json` (`allow-<command-name>`), or calls to it will be denied.**
+- **Auth window sandboxing:** No capability targets the auth window, so Jagex's login page cannot invoke Tauri commands. Its navigation handler only allows web schemes (`https`, `about`, `data`, `blob`); `http`, `file:` and custom schemes are refused.
 - **File permissions:** All files are created with `0o600` and directories with `0o700` on Unix (owner-only). See `paths.rs`.
 - **CSP:** The main window enforces `default-src 'self'; img-src 'self' https://cdn.runescape.com; script-src 'self'; base-uri 'self'`.
-- **HTTPS enforcement:** Download URLs and external links (news articles) are validated to use HTTPS before use.
+- **HTTPS enforcement:** Download URLs are validated to use HTTPS before use. `open_url` only opens HTTPS links on `runescape.com` / `jagex.com` (and subdomains).
 - **PKCE + nonce:** Login uses PKCE with S256 challenges; consent uses a cryptographically random nonce validated against the returned `id_token`.
 
 ## Data Structures
@@ -193,7 +205,7 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 
 ```
 {
-  user: { id, user_id, display_name, suffix },
+  user: { user_id, display_name, suffix },
   accounts: [{ account_id, display_name }],
   tokens: { access_token, id_token, refresh_token, sub, expiry },
   session_id: string
@@ -218,23 +230,29 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 |---|---|
 | `start_login` | Opens auth WebView window, handles two-step OAuth2 flow |
 | `get_sessions` | Returns all persisted sessions (tokens stripped) |
+| `take_startup_notices` | Returns and clears messages from the background startup refresh (emitted before the frontend was listening) |
 | `logout(sub)` | Removes a session by user ID, cleans up keyring |
-| `launch_runelite(sessionId, characterId, displayName)` | Validates session, downloads if needed, launches RuneLite |
+| `launch_runelite(sub, characterId)` | Looks up the user's session, checks the character belongs to it, refreshes tokens if needed, downloads if needed, launches RuneLite |
 | `fetch_news` | Fetches OSRS news RSS feed, returns raw XML string |
 | `fetch_psa` | Fetches OSRS PSA JSON, returns raw JSON string |
-| `check_jre_update` | Checks Adoptium API for a newer JRE version |
-| `update_jre` | Downloads and installs the latest JRE from Adoptium |
+| `check_jre_update` | Checks Adoptium for a newer version of the auto-downloaded JRE (returns `null` if none was downloaded); shown in Settings |
+| `update_jre` | Downloads and installs the latest JRE from Adoptium (Settings → Update Java) |
 | `get_config` | Returns app configuration |
 | `save_config(config)` | Saves app configuration |
-| `open_url(url)` | Opens an HTTPS URL in the default browser (direct process spawn, no plugin) |
+| `open_url(url)` | Opens an HTTPS URL on an allow-listed host (`runescape.com`, `jagex.com` and subdomains) in the default browser (direct process spawn, no plugin) |
+| `get_credential_storage_status` | Reports accounts whose tokens are in `credentials.json` instead of the keyring, or couldn't be read from it, plus an OS-specific hint |
+| `retry_secure_storage` | Re-initialises the keyring, recovers unreadable accounts and moves file-stored tokens into the keyring; returns the new status |
 
 ### Events (backend → frontend)
 
 | Event | Payload | Description |
 |---|---|---|
 | `auth-success` | `()` | Login completed; frontend should call `get_sessions()` |
+| `sessions-changed` | `()` | Sessions changed without a login (background refresh, expired session removed); re-fetch silently |
 | `auth-error` | `String` | Login failed with error message |
 | `launch-status` | `String` | Progress update during launch (e.g., "Downloading Java Runtime…") |
+| `auth-window-closed` | `()` | The current login window closed; if no `auth-success`/`auth-error` arrived first, the user cancelled |
+| `credential-storage-changed` | `()` | Sessions were saved; re-fetch `get_credential_storage_status()` to update the keyring warning |
 
 ## Rust Dependencies
 
@@ -243,11 +261,12 @@ tauri = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", features = ["native-tls", "json", "form", "http2", "charset", "system-proxy"] }
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
-getrandom = "0.3"
+getrandom = "0.4"
+tokio = { version = "1", features = ["macros"] }
 url = "2"
-dirs = "6"
+dirs = "7"
 log = "0.4"
 fern = "0.7"
 keyring-core = "1.0"

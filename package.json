@@ -2,6 +2,7 @@
   "name": "portal-nexus",
   "private": true,
   "version": "0.3.6",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "tauri": "tauri",

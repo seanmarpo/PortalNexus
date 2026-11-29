@@ -35,12 +35,12 @@ PortalNexus takes security seriously. Below is an overview of the measures in pl
 ### Credential Storage
 
 - **OS keyring for tokens.** OAuth2 tokens (`access_token`, `id_token`, `refresh_token`) are stored in your operating system's native credential store — macOS Keychain, Windows Credential Manager, or Linux Secret Service (GNOME Keyring / KWallet). Tokens are never written to disk in plaintext when a keyring is available.
-- **Graceful fallback.** If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon), tokens fall back to the on-disk `credentials.json` file. The file is created with restrictive permissions (see below).
+- **Visible fallback.** If the keyring is unavailable (e.g., headless Linux, missing secret-service daemon) or refuses a write, tokens fall back to the on-disk `credentials.json` file (owner-only permissions, but unencrypted). PortalNexus shows a warning banner when this happens, explains how to fix it for your OS, and moves the tokens back into the keyring as soon as it works again (or when you click **Retry**).
 - **Automatic migration.** Sessions saved in the legacy format (tokens in JSON) are automatically migrated to the keyring on first load.
 
 ### Token Isolation
 
-- **Tokens never reach the frontend.** The Rust backend strips sensitive tokens before sending session data to the WebView. The frontend only receives non-secret identifiers needed for the UI.
+- **Credentials never reach the frontend.** The Rust backend strips OAuth tokens and the game session ID before sending session data to the WebView. The frontend only receives non-secret identifiers needed for the UI.
 - **Auth window sandboxed.** The OAuth2 login window has no IPC capabilities — Jagex's login page cannot invoke any Tauri commands or access app state.
 
 ### Download Integrity
@@ -139,4 +139,4 @@ PortalNexus was developed using AI-assisted tools. You are welcome and encourage
 
 ## License
 
-MIT
+[MIT](LICENSE)

@@ -63,6 +63,18 @@ PortalNexus/
 └── package.json
 ```
 
+## Adding a Tauri command
+
+App commands are permission-checked. When you add a `#[tauri::command]`:
+
+1. Register it in `generate_handler!` in `src-tauri/src/lib.rs`.
+2. Add its name to `COMMANDS` in `src-tauri/build.rs`.
+3. Grant it to the main window in `src-tauri/capabilities/default.json` as `allow-<command-name>` (underscores become dashes, e.g. `get_sessions` → `allow-get-sessions`).
+
+If you skip step 2 or 3, calls from the UI fail with a "not allowed" error.
+
+Never return tokens or the game session ID to the frontend. Look them up in the backend instead.
+
 ## Scripts
 
 ### `./scripts/update-deps.sh`

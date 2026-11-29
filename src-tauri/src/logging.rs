@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn rfc3339_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock before UNIX epoch")
+        .unwrap_or_default()
         .as_secs();
 
     let sec_of_day = (secs % 86400) as u32;

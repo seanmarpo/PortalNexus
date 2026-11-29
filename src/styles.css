@@ -135,6 +135,14 @@ body {
     cursor: pointer;
 }
 
+.jre-update {
+    margin-top: 10px;
+}
+
+.jre-update.hidden {
+    display: none;
+}
+
 .settings-option input[type="checkbox"] {
     accent-color: var(--accent);
     width: 16px;
@@ -394,6 +402,66 @@ body {
     display: none !important;
 }
 
+/* --- Credential storage warning --- */
+.storage-banner {
+    width: 100%;
+    padding: 10px 24px;
+    background: rgba(231, 76, 60, 0.12);
+    border-left: 3px solid var(--danger);
+    font-size: 0.82rem;
+    color: var(--text-primary);
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+}
+
+.storage-banner.hidden {
+    display: none !important;
+}
+
+.storage-banner-text {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    line-height: 1.4;
+}
+
+.storage-banner-text strong {
+    color: var(--danger-hover);
+}
+
+.storage-banner-reason {
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    word-break: break-word;
+}
+
+.storage-banner-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.storage-banner-btn {
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    color: var(--text-primary);
+    border-radius: var(--radius);
+    padding: 4px 10px;
+    font-size: 0.78rem;
+    cursor: pointer;
+}
+
+.storage-banner-btn:hover:not(:disabled) {
+    background: var(--bg-card-hover);
+}
+
+.storage-banner-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
 /* --- News section --- */
 .news-section {
     padding: 10px 24px 6px;
@@ -534,6 +602,7 @@ body {
 .news-skeleton {
     min-width: 240px;
     max-width: 240px;
+    height: 200px;
     flex-shrink: 0;
     background: var(--bg-card);
     border: 1px solid var(--border-card);
@@ -579,4 +648,24 @@ body {
 ::-webkit-scrollbar-thumb {
     background: var(--border-card);
     border-radius: 3px;
+}
+
+/* ---------------------------------------------------------------------------
+   Utility classes (replace inline style attributes, which a strict CSP
+   without 'unsafe-inline' would block)
+   --------------------------------------------------------------------------- */
+
+.sign-in-icon {
+    vertical-align: middle;
+    margin-right: 6px;
+}
+
+.flex-spacer {
+    flex: 1;
+}
+
+.news-message {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    padding: 8px 0;
 }

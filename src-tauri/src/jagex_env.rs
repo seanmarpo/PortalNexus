@@ -1,4 +1,4 @@
-/// Jagex API environment constants.
+//! Jagex API environment constants.
 
 /// Primary Jagex account origin (OAuth2 endpoints).
 pub const ORIGIN: &str = "https://account.jagex.com";

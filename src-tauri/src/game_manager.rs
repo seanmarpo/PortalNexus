@@ -127,51 +127,42 @@ fn java_binary_name() -> &'static str {
 fn find_compatible_java() -> Result<String, String> {
     let java_bin_name = java_binary_name();
 
-    // 0-pre. Verify integrity of cached JRE before using it
+    // 0. Check for previously auto-downloaded JRE (with integrity verification)
     if let Ok(data_dir) = crate::paths::data_dir() {
-        let cached_java_check = data_dir.join("jre").join("bin").join(java_bin_name);
+        let cached_java = data_dir.join("jre").join("bin").join(java_bin_name);
         let hash_path = data_dir.join("jre").join("java.sha256");
-        if cached_java_check.exists() && hash_path.exists() {
-            match verify_file_hash(&cached_java_check, &hash_path) {
-                Ok(true) => info!("Cached JRE integrity verified"),
-                Ok(false) => {
-                    warn!("Cached JRE hash mismatch — will re-download");
-                    let _ = fs::remove_dir_all(data_dir.join("jre"));
+        if cached_java.exists() {
+            match verify_file_hash(&cached_java, &hash_path) {
+                Ok(true) => {
+                    info!("Cached JRE integrity verified");
+                    info!("Using cached JRE: {}", cached_java.display());
+                    return Ok(cached_java.to_string_lossy().into_owned());
                 }
-                Err(e) => warn!("Could not verify cached JRE hash: {e}"),
+                Ok(false) => {
+                    warn!("Cached JRE hash mismatch — removing corrupted JRE");
+                    fs::remove_dir_all(data_dir.join("jre")).map_err(|e| {
+                        format!("Cached JRE failed integrity check and could not be removed: {e}. Please manually delete ~/.portalnexus/jre/ and relaunch.")
+                    })?;
+                }
+                Err(e) => {
+                    return Err(format!("Could not verify cached JRE integrity: {e}. Please manually delete ~/.portalnexus/jre/ and relaunch."));
+                }
             }
         }
     }
 
-    // 0. Check for previously auto-downloaded JRE
-    if let Ok(data_dir) = crate::paths::data_dir() {
-        let cached_java = data_dir.join("jre").join("bin").join(java_bin_name);
-        if cached_java.exists() {
-            info!("Using cached JRE: {}", cached_java.display());
-            return Ok(cached_java.to_string_lossy().into_owned());
-        }
-    }
+    // Steps 1–6 only *collect* candidate paths, in priority order.  Each is
+    // then validated by actually running `java -version`, so stubs (macOS's
+    // `/usr/bin/java` "install Java" shim), broken symlinks and too-old JVMs
+    // (e.g. Java 8) are skipped instead of being handed to RuneLite.
+    let mut candidates: Vec<PathBuf> = Vec::new();
 
     // 1–2. macOS: request a specific compatible version via /usr/libexec/java_home
     #[cfg(target_os = "macos")]
     {
         for version in &["21", "17", "11"] {
-            if let Ok(output) = Command::new("/usr/libexec/java_home")
-                .args(["-v", version])
-                .output()
-            {
-                if output.status.success() {
-                    let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    let candidate = PathBuf::from(&home).join("bin").join("java");
-                    if candidate.exists() {
-                        info!(
-                            "Found Java {} via /usr/libexec/java_home: {}",
-                            version,
-                            candidate.display()
-                        );
-                        return Ok(candidate.to_string_lossy().into_owned());
-                    }
-                }
+            if let Some(home) = macos_java_home(&["-v", version]) {
+                candidates.push(home.join("bin").join("java"));
             }
         }
     }
@@ -179,22 +170,11 @@ fn find_compatible_java() -> Result<String, String> {
     // 1–2. Linux: check well-known JVM paths (prefer 21, then 17, then 11)
     #[cfg(target_os = "linux")]
     {
-        let linux_jvm_paths = [
-            "/usr/lib/jvm/java-21-openjdk-amd64/bin/java",
-            "/usr/lib/jvm/java-21-openjdk/bin/java",
-            "/usr/lib/jvm/java-21/bin/java",
-            "/usr/lib/jvm/java-17-openjdk-amd64/bin/java",
-            "/usr/lib/jvm/java-17-openjdk/bin/java",
-            "/usr/lib/jvm/java-17/bin/java",
-            "/usr/lib/jvm/java-11-openjdk-amd64/bin/java",
-            "/usr/lib/jvm/java-11-openjdk/bin/java",
-            "/usr/lib/jvm/java-11/bin/java",
-        ];
-        for path in &linux_jvm_paths {
-            let p = PathBuf::from(path);
-            if p.exists() {
-                info!("Found compatible Java at: {path}");
-                return Ok(path.to_string());
+        for version in ["21", "17", "11"] {
+            for suffix in ["-openjdk-amd64", "-openjdk-arm64", "-openjdk", ""] {
+                candidates.push(PathBuf::from(format!(
+                    "/usr/lib/jvm/java-{version}{suffix}/bin/java"
+                )));
             }
         }
     }
@@ -209,23 +189,15 @@ fn find_compatible_java() -> Result<String, String> {
         ];
         for version_prefix in &["jre-21", "jdk-21", "jre-17", "jdk-17", "jre-11", "jdk-11"] {
             for base in &program_files_dirs {
-                let base_path = PathBuf::from(base);
-                if !base_path.exists() {
-                    continue;
-                }
-                if let Ok(entries) = fs::read_dir(&base_path) {
+                if let Ok(entries) = fs::read_dir(base) {
                     let mut matches: Vec<_> = entries
                         .filter_map(|e| e.ok())
                         .filter(|e| e.file_name().to_string_lossy().starts_with(version_prefix))
                         .collect();
                     // Sort descending so we get the newest patch version first
-                    matches.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+                    matches.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
                     for entry in matches {
-                        let candidate = entry.path().join("bin").join(java_bin_name);
-                        if candidate.exists() {
-                            info!("Found Java at: {}", candidate.display());
-                            return Ok(candidate.to_string_lossy().into_owned());
-                        }
+                        candidates.push(entry.path().join("bin").join(java_bin_name));
                     }
                 }
             }
@@ -234,46 +206,28 @@ fn find_compatible_java() -> Result<String, String> {
 
     // 3. JAVA_HOME (user override)
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let candidate = PathBuf::from(&java_home).join("bin").join(java_bin_name);
-        if candidate.exists() {
-            info!("Using JAVA_HOME: {}", candidate.display());
-            return Ok(candidate.to_string_lossy().into_owned());
-        }
-        warn!("JAVA_HOME is set ({java_home}) but bin/{java_bin_name} not found there");
+        candidates.push(PathBuf::from(&java_home).join("bin").join(java_bin_name));
     }
 
     // 4. macOS: system default
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = Command::new("/usr/libexec/java_home").output() {
-            if output.status.success() {
-                let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let candidate = PathBuf::from(&home).join("bin").join("java");
-                if candidate.exists() {
-                    info!("Using system default Java: {}", candidate.display());
-                    return Ok(candidate.to_string_lossy().into_owned());
-                }
-            }
+        if let Some(home) = macos_java_home(&[]) {
+            candidates.push(home.join("bin").join("java"));
         }
     }
 
     // 4. Linux: system default JVM symlinks
     #[cfg(target_os = "linux")]
     {
-        let linux_defaults = [
-            "/usr/lib/jvm/default-java/bin/java",
-            "/usr/lib/jvm/default/bin/java",
-        ];
-        for path in &linux_defaults {
-            let p = PathBuf::from(path);
-            if p.exists() {
-                info!("Using system default Java: {path}");
-                return Ok(path.to_string());
-            }
-        }
+        candidates.push(PathBuf::from("/usr/lib/jvm/default-java/bin/java"));
+        candidates.push(PathBuf::from("/usr/lib/jvm/default/bin/java"));
     }
 
-    // 5. Well-known paths (Homebrew on Apple Silicon, Homebrew on Intel, system)
+    // 5. Well-known paths (Homebrew on Apple Silicon / Intel).
+    // `/usr/bin/java` is deliberately absent on macOS: it is a system stub
+    // that only works if a JDK is registered, in which case `java_home`
+    // above has already found it.
     #[cfg(target_os = "macos")]
     let well_known: &[&str] = &[
         "/opt/homebrew/opt/openjdk@21/bin/java",
@@ -286,25 +240,13 @@ fn find_compatible_java() -> Result<String, String> {
         "/usr/local/opt/openjdk@11/bin/java",
         "/usr/local/opt/openjdk/bin/java",
         "/usr/local/bin/java",
-        "/usr/bin/java",
     ];
     // 5. Well-known paths (Snap, system binary)
     #[cfg(target_os = "linux")]
     let well_known: &[&str] = &["/snap/openjdk/current/jdk/bin/java", "/usr/bin/java"];
     #[cfg(target_os = "windows")]
     let well_known: &[&str] = &[];
-    for path in well_known {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            // Skip shim scripts (real binaries are > 100 KB)
-            if let Ok(meta) = fs::metadata(&p) {
-                if meta.len() > 1024 {
-                    info!("Found Java at well-known path: {path}");
-                    return Ok(path.to_string());
-                }
-            }
-        }
-    }
+    candidates.extend(well_known.iter().map(PathBuf::from));
 
     // 6. Check if java exists in PATH
     #[cfg(not(target_os = "windows"))]
@@ -313,31 +255,125 @@ fn find_compatible_java() -> Result<String, String> {
             if output.status.success() {
                 let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !path.is_empty() {
-                    info!("Found java in PATH: {path}");
-                    return Ok(path);
+                    candidates.push(PathBuf::from(path));
                 }
             }
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(output) = Command::new("where.exe").arg("javaw.exe").output() {
+        let mut cmd = Command::new("where.exe");
+        cmd.arg("javaw.exe");
+        hide_console_window(&mut cmd);
+        if let Ok(output) = cmd.output() {
             if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !path.is_empty() {
-                    info!("Found javaw.exe via where.exe: {path}");
-                    return Ok(path);
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        candidates.push(PathBuf::from(line));
+                    }
                 }
             }
         }
     }
 
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates {
+        if !seen.insert(candidate.clone()) || !candidate.exists() {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if fs::canonicalize(&candidate).ok().as_deref() == Some(Path::new("/usr/bin/java")) {
+            info!("Skipping macOS system Java stub: {}", candidate.display());
+            continue;
+        }
+        match java_major_version(&candidate) {
+            Some(v) if v >= MIN_JAVA_VERSION => {
+                info!("Found Java {v}: {}", candidate.display());
+                return Ok(candidate.to_string_lossy().into_owned());
+            }
+            Some(v) => info!(
+                "Skipping Java {v} at {} (RuneLite needs Java {MIN_JAVA_VERSION}+)",
+                candidate.display()
+            ),
+            None => info!("Skipping unusable Java at {}", candidate.display()),
+        }
+    }
+
     Err("No Java installation found".to_string())
+}
+
+/// Oldest Java major version RuneLite supports.
+const MIN_JAVA_VERSION: u32 = 11;
+
+/// Run `/usr/libexec/java_home [args]` and return the reported JAVA_HOME.
+#[cfg(target_os = "macos")]
+fn macos_java_home(args: &[&str]) -> Option<PathBuf> {
+    let output = Command::new("/usr/libexec/java_home")
+        .args(args)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!home.is_empty()).then(|| PathBuf::from(home))
+}
+
+/// Prevent a console window from flashing up when a GUI app runs a
+/// console program on Windows.
+#[cfg(target_os = "windows")]
+fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Run `<java> -version` and return the major version, or `None` if the
+/// binary does not run successfully (stub, broken install, wrong arch…).
+///
+/// On Windows the sibling `java.exe` is queried instead of `javaw.exe`,
+/// since `javaw` is a GUI-subsystem binary.
+fn java_major_version(java: &Path) -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    let probe = {
+        let sibling = java.with_file_name("java.exe");
+        if sibling.exists() {
+            sibling
+        } else {
+            java.to_path_buf()
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let probe = java.to_path_buf();
+
+    let mut cmd = Command::new(&probe);
+    cmd.arg("-version").stdin(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    hide_console_window(&mut cmd);
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // `java -version` prints to stderr, e.g. `openjdk version "21.0.5" …`
+    // or, for Java 8, `java version "1.8.0_292"`.
+    let text = String::from_utf8_lossy(&output.stderr);
+    parse_java_major_version(&text)
+}
+
+/// Extract the major version from `java -version` output.
+fn parse_java_major_version(text: &str) -> Option<u32> {
+    let quoted = text.split('"').nth(1)?;
+    let mut parts = quoted.split(|c: char| !c.is_ascii_digit());
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        // Legacy scheme: "1.8.0_292" → 8
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -346,13 +382,18 @@ fn find_compatible_java() -> Result<String, String> {
 
 /// Download a portable JRE 21 from Eclipse Adoptium (Temurin) and cache it
 /// in `~/.portalnexus/jre/`.  Returns the path to the java binary.
-async fn download_jre(app: &tauri::AppHandle) -> Result<String, String> {
+///
+/// With `force = false` an existing JRE is reused.  With `force = true`
+/// (updates) a fresh copy is always downloaded; the existing JRE stays in
+/// place until the new one is fully downloaded, verified and extracted, and
+/// is restored if the final swap fails.
+async fn download_jre(app: &tauri::AppHandle, force: bool) -> Result<String, String> {
     let data_dir = crate::paths::data_dir()?;
     let jre_dir = data_dir.join("jre");
     let java_bin = jre_dir.join("bin").join(java_binary_name());
 
     // Already downloaded?
-    if java_bin.exists() {
+    if !force && java_bin.exists() {
         info!("Cached JRE found: {}", java_bin.display());
         return Ok(java_bin.to_string_lossy().into_owned());
     }
@@ -391,9 +432,8 @@ async fn download_jre(app: &tauri::AppHandle) -> Result<String, String> {
     let _ = app.emit("launch-status", "Downloading Java Runtime\u{2026}");
     info!("Downloading JRE 21 from Adoptium ({os}/{arch})\u{2026}");
 
-    let mut response = crate::http::CLIENT
+    let mut response = crate::http::DOWNLOAD_CLIENT
         .get(download_url)
-        .timeout(crate::http::DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("JRE download request failed: {e}"))?
@@ -493,40 +533,65 @@ async fn download_jre(app: &tauri::AppHandle) -> Result<String, String> {
         .find(|e| e.path().is_dir())
         .ok_or("No directory found in extracted JRE tarball")?;
 
-    // Move into final location
-    if jre_dir.exists() {
-        let _ = fs::remove_dir_all(&jre_dir);
-    }
-    fs::rename(extracted_dir.path(), &jre_dir)
-        .map_err(|e| format!("Failed to move extracted JRE into place: {e}"))?;
+    // macOS archives use an app-bundle layout (`jdk-…-jre/Contents/Home/bin/java`),
+    // whereas Linux/Windows archives have `bin/` at the top level.  Move the
+    // directory that actually contains `bin/` so the final layout is always
+    // `jre/bin/java`.  `Contents/Home` is self-contained, so moving it out of
+    // the bundle is safe.
+    let bundle_home = extracted_dir.path().join("Contents").join("Home");
+    let jre_root = if bundle_home.join("bin").is_dir() {
+        bundle_home
+    } else {
+        extracted_dir.path()
+    };
 
-    // Clean up
-    let _ = fs::remove_dir_all(&extract_tmp);
-    let _ = fs::remove_file(&archive_path);
-
-    if !java_bin.exists() {
+    // Validate and stamp the new JRE *before* it replaces anything, so a
+    // broken download never displaces a working JRE.
+    let new_java_bin = jre_root.join("bin").join(java_binary_name());
+    if !new_java_bin.exists() {
+        let _ = fs::remove_dir_all(&extract_tmp);
+        let _ = fs::remove_file(&archive_path);
         return Err(format!(
-            "JRE extracted but {} not found at {}",
-            java_binary_name(),
-            java_bin.display()
+            "JRE extracted but {} not found in archive",
+            java_binary_name()
         ));
     }
 
-    info!("JRE 21 installed to {}", jre_dir.display());
-
     // Store hash of the java binary for local integrity verification on
     // subsequent launches (detects on-disk corruption / partial writes).
-    let hash_path = jre_dir.join("java.sha256");
-    store_file_hash(&java_bin, &hash_path)?;
+    store_file_hash(&new_java_bin, &jre_root.join("java.sha256"))?;
 
-    // Extract and store version from the extracted directory name
-    if let Some(version) = extract_jre_version(&jre_dir) {
-        let version_path = jre_dir.join("version.txt");
-        crate::paths::write_private_file(&version_path, version.as_bytes())
+    // Record the version (read from the `release` file Adoptium ships).
+    if let Some(version) = extract_jre_version(&jre_root) {
+        crate::paths::write_private_file(&jre_root.join("version.txt"), version.as_bytes())
             .map_err(|e| format!("Failed to write JRE version file: {e}"))?;
         info!("JRE version: {version}");
     }
 
+    // Swap into place: move any existing JRE aside, move the new one in,
+    // then delete the old one.  If the move-in fails, restore the old JRE.
+    let old_jre_dir = data_dir.join("jre-old");
+    if old_jre_dir.exists() {
+        let _ = fs::remove_dir_all(&old_jre_dir);
+    }
+    let had_old = jre_dir.exists();
+    if had_old {
+        fs::rename(&jre_dir, &old_jre_dir)
+            .map_err(|e| format!("Failed to move existing JRE aside: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&jre_root, &jre_dir) {
+        if had_old {
+            let _ = fs::rename(&old_jre_dir, &jre_dir);
+        }
+        return Err(format!("Failed to move extracted JRE into place: {e}"));
+    }
+
+    // Clean up
+    let _ = fs::remove_dir_all(&old_jre_dir);
+    let _ = fs::remove_dir_all(&extract_tmp);
+    let _ = fs::remove_file(&archive_path);
+
+    info!("JRE 21 installed to {}", jre_dir.display());
     Ok(java_bin.to_string_lossy().into_owned())
 }
 
@@ -637,6 +702,8 @@ pub async fn check_jre_update() -> Result<Option<String>, String> {
         .send()
         .await
         .map_err(|e| format!("Adoptium API request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Adoptium API returned error: {e}"))?
         .json()
         .await
         .map_err(|e| format!("Failed to parse Adoptium response: {e}"))?;
@@ -655,20 +722,15 @@ pub async fn check_jre_update() -> Result<Option<String>, String> {
 }
 
 /// Update the JRE to the latest version from Adoptium.
-/// Removes the existing JRE and downloads a fresh copy.
+///
+/// The existing JRE is kept until the new one is fully downloaded and
+/// verified, so a failed update leaves the old JRE working.  The caller must
+/// hold the launch guard so RuneLite is not started mid-swap.
 /// Returns the new version string.
 pub async fn update_jre(app: &tauri::AppHandle) -> Result<String, String> {
-    let data_dir = crate::paths::data_dir()?;
-    let jre_dir = data_dir.join("jre");
+    let jre_dir = crate::paths::data_dir()?.join("jre");
 
-    // Remove existing JRE
-    if jre_dir.exists() {
-        info!("Removing existing JRE for update…");
-        fs::remove_dir_all(&jre_dir).map_err(|e| format!("Failed to remove existing JRE: {e}"))?;
-    }
-
-    // Download fresh JRE
-    let java_path = download_jre(app).await?;
+    let java_path = download_jre(app, true).await?;
 
     // Read the version that was just installed
     let version_path = jre_dir.join("version.txt");
@@ -706,11 +768,6 @@ fn runelite_jar_path() -> Result<PathBuf, String> {
     Ok(crate::paths::data_dir()?.join("runelite.jar"))
 }
 
-/// Path where we persist the last-seen RuneLite release asset ID.
-fn runelite_asset_id_path() -> Result<PathBuf, String> {
-    Ok(crate::paths::data_dir()?.join("runelite_asset_id.txt"))
-}
-
 /// Ensure the RuneLite jar is on disk and return its path.
 ///
 /// RuneLite auto-updates itself at startup, so we only need to download the
@@ -718,7 +775,6 @@ fn runelite_asset_id_path() -> Result<PathBuf, String> {
 /// passes its local integrity check we use it directly — no network call.
 async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let jar = runelite_jar_path()?;
-    let id_file = runelite_asset_id_path()?;
     let hash_path = jar.with_extension("jar.sha256");
 
     // ── Fast path: jar already on disk with a valid hash ────────────
@@ -759,9 +815,8 @@ async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> 
 
     let _ = app.emit("launch-status", "Downloading RuneLite\u{2026}");
     info!("Downloading RuneLite.jar (asset id {remote_id})\u{2026}");
-    let mut response = crate::http::CLIENT
+    let mut response = crate::http::DOWNLOAD_CLIENT
         .get(&asset.browser_download_url)
-        .timeout(crate::http::DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("RuneLite download failed: {e}"))?
@@ -769,7 +824,7 @@ async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> 
         .map_err(|e| format!("RuneLite download returned error: {e}"))?;
 
     // Stream the download to disk while computing SHA-256 incrementally.
-    let jar_tmp = jar.with_extension("jar.tmp");
+    let jar_tmp = jar.with_extension("jar.download");
     let mut jar_file = crate::paths::create_private_file(&jar_tmp)
         .map_err(|e| format!("Failed to create RuneLite jar temp file: {e}"))?;
     let mut hasher = Sha256::new();
@@ -807,14 +862,17 @@ async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> 
         }
         info!("RuneLite.jar download integrity verified (SHA-256 matches GitHub digest)");
     } else {
-        warn!("GitHub release did not include a digest — skipping download verification");
+        let _ = fs::remove_file(&jar_tmp);
+        return Err("RuneLite download could not be verified: GitHub release did not include a checksum digest. Please try again later.".to_string());
     }
 
     // Atomically move verified jar into place
     fs::rename(&jar_tmp, &jar)
         .map_err(|e| format!("Failed to move RuneLite jar into place: {e}"))?;
-    crate::paths::write_private_file(&id_file, remote_id.as_bytes())
-        .map_err(|e| format!("Failed to write asset id file: {e}"))?;
+    // Remove the obsolete asset-id file written by older versions.
+    if let Ok(dir) = crate::paths::data_dir() {
+        let _ = fs::remove_file(dir.join("runelite_asset_id.txt"));
+    }
 
     // Store the verified hash for local integrity checks on subsequent launches.
     crate::paths::write_private_file(&hash_path, download_hash.as_bytes())
@@ -1018,7 +1076,7 @@ async fn launch_runelite_jar(
         Ok(path) => path,
         Err(e) => {
             info!("No system Java found ({e}), downloading JRE 21\u{2026}");
-            download_jre(app).await?
+            download_jre(app, false).await?
         }
     };
 
@@ -1077,17 +1135,8 @@ async fn launch_runelite_jar(
                 cmd.env_remove(&key);
             }
         }
-        // Restore original LD_LIBRARY_PATH if it was modified by AppImage.
-        if std::env::var_os("APPIMAGE").is_some() {
-            match std::env::var_os("LD_LIBRARY_PATH_ORIG") {
-                Some(orig) => {
-                    cmd.env("LD_LIBRARY_PATH", orig);
-                }
-                None => {
-                    cmd.env_remove("LD_LIBRARY_PATH");
-                }
-            }
-        }
+        // Restore original LD_LIBRARY_PATH and clean AppImage env vars.
+        crate::paths::strip_appimage_env(&mut cmd);
     }
 
     // On Unix, detach the child into its own session (setsid) so it is fully
@@ -1127,4 +1176,42 @@ async fn launch_runelite_jar(
     });
 
     Ok(format!("RuneLite launched via java -jar (pid {pid})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_java_major_versions() {
+        let cases = [
+            (
+                "openjdk version \"21.0.5\" 2024-10-15\nOpenJDK Runtime…",
+                Some(21),
+            ),
+            ("openjdk version \"17\" 2021-09-14", Some(17)),
+            ("java version \"1.8.0_292\"\nJava(TM) SE Runtime…", Some(8)),
+            ("openjdk version \"25-ea\" 2025-09-16", Some(25)),
+            (
+                "The operation couldn't be completed. Unable to locate a Java Runtime.",
+                None,
+            ),
+            ("", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_java_major_version(input),
+                expected,
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compares_jre_versions() {
+        assert!(is_newer_version("21.0.5", "21.0.6+7"));
+        assert!(!is_newer_version("21.0.5", "21.0.5+11.0.LTS"));
+        assert!(!is_newer_version("21.0.6", "21.0.5"));
+        assert!(is_newer_version("21.0", "21.0.1"));
+    }
 }

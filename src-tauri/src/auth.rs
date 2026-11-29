@@ -27,7 +27,6 @@ pub struct AuthTokens {
 /// A Jagex user's public identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
-    pub id: String,
     pub user_id: String,
     pub display_name: String,
     pub suffix: String,
@@ -77,9 +76,12 @@ impl StoredSession {
 // Login state shared between the two auth steps
 // ---------------------------------------------------------------------------
 
-/// Tracks state across the two-step auth flow (login → consent).
-#[derive(Debug, Clone)]
+/// Tracks state across the two-step auth flow (login → consent) for a
+/// single login attempt (one auth window).
+#[derive(Debug)]
 pub struct LoginState {
+    /// PKCE code_verifier for step 1; taken when the code is exchanged.
+    pub code_verifier: Option<String>,
     /// Tokens obtained in step 1 (initial OAuth2 login).
     pub tokens: Option<AuthTokens>,
     /// Nonce generated for the consent request, validated in step 2.
@@ -87,8 +89,9 @@ pub struct LoginState {
 }
 
 impl LoginState {
-    pub fn new() -> Arc<Mutex<Self>> {
+    pub fn new(code_verifier: String) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
+            code_verifier: Some(code_verifier),
             tokens: None,
             nonce: None,
         }))
@@ -120,7 +123,7 @@ pub fn code_challenge(verifier: &str) -> String {
 pub fn random_state() -> String {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).expect("getrandom failed");
-    URL_SAFE_NO_PAD.encode(&buf)
+    URL_SAFE_NO_PAD.encode(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +156,10 @@ pub fn build_auth_url(challenge: &str, state: &str) -> String {
 /// Build the consent URL (step 2). Uses the id_token from step 1 as a hint,
 /// and a different client_id. The response comes back to `http://localhost`
 /// with `id_token` and `code` in the URL fragment.
+///
+/// The redirect is bound to this request by the `nonce` (checked in the
+/// returned id_token); the `state` parameter is sent only because the
+/// authorization server expects one.
 pub fn build_consent_url(id_token_hint: &str, nonce: &str) -> String {
     let state = random_state();
     let params = url::form_urlencoded::Serializer::new(String::new())
@@ -174,17 +181,66 @@ fn urlencoding(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// HTTP response helper
+// ---------------------------------------------------------------------------
+
+/// Check an HTTP response status and return a sanitized error if it failed.
+/// Logs the full server response body for debugging but returns only a generic
+/// user-facing message.
+async fn check_response(
+    resp: reqwest::Response,
+    context: &str,
+) -> Result<reqwest::Response, String> {
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        error!("{context} failed ({status}): {body}");
+        return Err(format!("{context} failed (HTTP {status})"));
+    }
+    Ok(resp)
+}
+
+// ---------------------------------------------------------------------------
 // Token exchange
 // ---------------------------------------------------------------------------
 
 /// Raw token response from Jagex's OAuth2 /token endpoint.
+///
+/// `id_token`, `refresh_token` and `expires_in` are optional: OAuth2 servers
+/// may omit them on a refresh-token grant (RFC 6749 §6, OIDC Core §12.2).
+/// The authorization-code exchange requires the first two; a refresh falls
+/// back to the previous values.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
-    id_token: String,
-    refresh_token: String,
     #[serde(default)]
-    expires_in: u64,
+    id_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+/// Token lifetime assumed when the server does not send `expires_in`
+/// (or sends 0), so we don't force a refresh on every launch.
+const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
+
+/// Compute an absolute expiry (ms since epoch) from an `expires_in` value.
+fn expiry_from(expires_in: Option<u64>) -> u64 {
+    let secs = match expires_in {
+        Some(s) if s > 0 => s,
+        _ => DEFAULT_TOKEN_LIFETIME_SECS,
+    };
+    now_millis() + secs * 1000
+}
+
+/// Extract the `sub` claim from an id_token.
+fn sub_from_id_token(id_token: &str) -> Result<String, String> {
+    let payload = decode_jwt_payload(id_token)?;
+    payload["sub"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "id_token JWT missing `sub` claim".to_string())
 }
 
 /// Decode the **payload** section of a JWT (no signature verification — we are
@@ -229,33 +285,25 @@ pub async fn exchange_code(code: &str, code_verifier: &str) -> Result<AuthTokens
         .await
         .map_err(|e| format!("Token exchange request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        error!("Token exchange failed ({status}): {body}");
-        return Err(format!("Token exchange failed ({status}): {body}"));
-    }
+    let resp = check_response(resp, "Token exchange").await?;
 
     let tr: TokenResponse = resp
         .json()
         .await
         .map_err(|e| format!("Failed to parse token response: {e}"))?;
 
-    // Decode `sub` from the id_token JWT payload.
-    let payload = decode_jwt_payload(&tr.id_token)?;
-    let sub = payload["sub"]
-        .as_str()
-        .ok_or("id_token JWT missing `sub` claim")?
-        .to_string();
-
-    let expiry = now_millis() + tr.expires_in * 1000;
+    let id_token = tr.id_token.ok_or("Token response missing id_token")?;
+    let refresh_token = tr
+        .refresh_token
+        .ok_or("Token response missing refresh_token")?;
+    let sub = sub_from_id_token(&id_token)?;
 
     Ok(AuthTokens {
         access_token: tr.access_token,
-        id_token: tr.id_token,
-        refresh_token: tr.refresh_token,
+        id_token,
+        refresh_token,
         sub,
-        expiry,
+        expiry: expiry_from(tr.expires_in),
     })
 }
 
@@ -263,12 +311,39 @@ pub async fn exchange_code(code: &str, code_verifier: &str) -> Result<AuthTokens
 // Refresh tokens
 // ---------------------------------------------------------------------------
 
+/// Why a token refresh failed.
+///
+/// Only [`RefreshError::Rejected`] means the session is dead and should be
+/// removed.  Everything else (offline, DNS failure, timeout, 5xx, unexpected
+/// response body) is treated as transient so a flaky network never signs the
+/// user out.
+#[derive(Debug)]
+pub enum RefreshError {
+    /// The auth server explicitly rejected the refresh token (HTTP 400/401,
+    /// e.g. `invalid_grant`).  The user must sign in again.
+    Rejected(String),
+    /// Any other failure.  The session should be kept.
+    Transient(String),
+}
+
+impl std::fmt::Display for RefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RefreshError::Rejected(m) | RefreshError::Transient(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Refresh an expired token set.
-pub async fn refresh_tokens(refresh_token: &str) -> Result<AuthTokens, String> {
+///
+/// Any field the server omits (`id_token`, `refresh_token`) is carried over
+/// from `old`.  `sub` is always kept from `old`; if a new id_token is
+/// returned for a *different* user, the refresh is treated as rejected.
+pub async fn refresh_tokens(old: &AuthTokens) -> Result<AuthTokens, RefreshError> {
     let params = [
         ("grant_type", "refresh_token"),
         ("client_id", jagex_env::CLIENT_ID),
-        ("refresh_token", refresh_token),
+        ("refresh_token", old.refresh_token.as_str()),
     ];
 
     info!("Refreshing tokens…");
@@ -277,34 +352,50 @@ pub async fn refresh_tokens(refresh_token: &str) -> Result<AuthTokens, String> {
         .form(&params)
         .send()
         .await
-        .map_err(|e| format!("Token refresh request failed: {e}"))?;
+        .map_err(|e| RefreshError::Transient(format!("Token refresh request failed: {e}")))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
+    let status = resp.status();
+    if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         error!("Token refresh failed ({status}): {body}");
-        return Err(format!("Token refresh failed ({status}): {body}"));
+        let msg = format!("Token refresh failed (HTTP {status})");
+        return Err(
+            if status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::UNAUTHORIZED
+            {
+                RefreshError::Rejected(msg)
+            } else {
+                RefreshError::Transient(msg)
+            },
+        );
     }
 
     let tr: TokenResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse refresh response: {e}"))?;
+        .map_err(|e| RefreshError::Transient(format!("Failed to parse refresh response: {e}")))?;
 
-    let payload = decode_jwt_payload(&tr.id_token)?;
-    let sub = payload["sub"]
-        .as_str()
-        .ok_or("id_token JWT missing `sub` claim")?
-        .to_string();
-
-    let expiry = now_millis() + tr.expires_in * 1000;
+    let id_token = match tr.id_token {
+        Some(new_id_token) => {
+            let sub = sub_from_id_token(&new_id_token).map_err(RefreshError::Transient)?;
+            if sub != old.sub {
+                return Err(RefreshError::Rejected(
+                    "Refreshed id_token belongs to a different user".into(),
+                ));
+            }
+            new_id_token
+        }
+        None => old.id_token.clone(),
+    };
 
     Ok(AuthTokens {
         access_token: tr.access_token,
-        id_token: tr.id_token,
-        refresh_token: tr.refresh_token,
-        sub,
-        expiry,
+        id_token,
+        refresh_token: tr
+            .refresh_token
+            .unwrap_or_else(|| old.refresh_token.clone()),
+        sub: old.sub.clone(),
+        expiry: expiry_from(tr.expires_in),
     })
 }
 
@@ -334,12 +425,7 @@ pub async fn get_session_id(id_token: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("Session ID request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        error!("Session ID request failed ({status}): {body}");
-        return Err(format!("Session ID request failed ({status}): {body}"));
-    }
+    let resp = check_response(resp, "Session ID request").await?;
 
     let r: Resp = resp
         .json()
@@ -358,25 +444,16 @@ pub async fn get_user_display_name(sub: &str, access_token: &str) -> Result<User
         .await
         .map_err(|e| format!("User display name request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        // The endpoint may return 404 if the user has no display name set.
-        // In that case we'll fall back to a placeholder.
-        if status == reqwest::StatusCode::NOT_FOUND {
-            info!("User has no display name set, using fallback");
-            return Ok(User {
-                id: sub.to_string(),
-                user_id: sub.to_string(),
-                display_name: "Jagex User".to_string(),
-                suffix: String::new(),
-            });
-        }
-        error!("User display name request failed ({status}): {body}");
-        return Err(format!(
-            "User display name request failed ({status}): {body}"
-        ));
+    // The endpoint may return 404 if the user has no display name set.
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        info!("User has no display name set, using fallback");
+        return Ok(User {
+            user_id: sub.to_string(),
+            display_name: "Jagex User".to_string(),
+            suffix: String::new(),
+        });
     }
+    let resp = check_response(resp, "User display name request").await?;
 
     /// Intermediate response shape from the Jagex API.
     #[derive(Deserialize)]
@@ -395,7 +472,6 @@ pub async fn get_user_display_name(sub: &str, access_token: &str) -> Result<User
         .map_err(|e| format!("Failed to parse user display name response: {e}"))?;
 
     Ok(User {
-        id: sub.to_string(),
         user_id: r.user_id.unwrap_or_else(|| sub.to_string()),
         display_name: r.display_name.unwrap_or_else(|| "Jagex User".to_string()),
         suffix: r.suffix.unwrap_or_default(),
@@ -412,12 +488,7 @@ pub async fn get_accounts(session_id: &str) -> Result<Vec<Account>, String> {
         .await
         .map_err(|e| format!("Accounts request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        error!("Accounts request failed ({status}): {body}");
-        return Err(format!("Accounts request failed ({status}): {body}"));
-    }
+    let resp = check_response(resp, "Accounts request").await?;
 
     /// Shape of each account entry returned by the API.
     #[derive(Deserialize)]
@@ -449,9 +520,8 @@ pub fn validate_id_token_nonce(token: &str, expected_nonce: &str) -> Result<(), 
         .as_str()
         .ok_or("id_token JWT missing `nonce` claim")?;
     if nonce != expected_nonce {
-        return Err(format!(
-            "Nonce mismatch: expected {expected_nonce}, got {nonce}"
-        ));
+        error!("Consent nonce mismatch — possible session corruption");
+        return Err("Authentication was not successful due to a session mismatch. Please try logging in again.".to_string());
     }
     Ok(())
 }
@@ -465,10 +535,11 @@ pub async fn complete_login_with_consent(
 ) -> Result<Session, String> {
     // The consent id_token is what the sessions API accepts
     let session_id = get_session_id(consent_id_token).await?;
-    // Use the access_token from step 1 for user profile
-    let user = get_user_display_name(&tokens.sub, &tokens.access_token).await?;
-    // Use the session_id for game accounts
-    let accounts = get_accounts(&session_id).await?;
+    // Fetch user profile and game accounts in parallel — they are independent
+    let (user, accounts) = tokio::try_join!(
+        get_user_display_name(&tokens.sub, &tokens.access_token),
+        get_accounts(&session_id),
+    )?;
 
     Ok(Session {
         user,

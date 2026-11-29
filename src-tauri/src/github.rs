@@ -42,11 +42,29 @@ pub async fn get_latest_release(owner: &str, repo: &str) -> Result<Release, Stri
     let resp = crate::http::CLIENT
         .get(&url)
         .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
-        .map_err(|e| format!("GitHub API request failed: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub API returned error: {e}"))?;
+        .map_err(|e| format!("GitHub API request failed: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || (status == reqwest::StatusCode::FORBIDDEN
+                && resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("0"))
+        {
+            return Err(
+                "GitHub API rate limit exceeded — please wait a few minutes and try again"
+                    .to_string(),
+            );
+        }
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("GitHub API returned error ({status}): {body}"));
+    }
 
     resp.json::<Release>()
         .await

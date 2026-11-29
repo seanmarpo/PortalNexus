@@ -11,6 +11,7 @@ const { listen } = window.__TAURI__.event;
 let sessions = [];
 let selectedUserId = null; // the `sub` / user id of the selected session
 let selectedCharacterId = null; // chosen character within the selected session
+let loginInProgress = false; // an auth window is open and hasn't reported back
 
 let config = {
   selected_user_id: null,
@@ -31,7 +32,15 @@ let $accountsArea,
   $newsArrowLeft,
   $newsArrowRight,
   $psaBanner,
-  $psaText;
+  $psaText,
+  $storageBanner,
+  $storageMessages,
+  $storageRetry;
+
+// Signature of the storage warning the user dismissed (shown again only if
+// the situation changes).
+let dismissedStorageWarning = null;
+let lastStorageWarning = null;
 
 // News carousel state
 let newsScrollIndex = 0;
@@ -54,6 +63,48 @@ async function init() {
   $newsArrowRight = document.getElementById("news-arrow-right");
   $psaBanner = document.getElementById("psa-banner");
   $psaText = document.getElementById("psa-text");
+  $storageBanner = document.getElementById("storage-banner");
+  $storageMessages = document.getElementById("storage-messages");
+  $storageRetry = document.getElementById("storage-retry");
+
+  // --- Backend event listeners ---
+  // Registered before any other await so events emitted by the background
+  // startup token refresh are not missed while config/sessions load.
+  await listen("auth-success", async () => {
+    loginInProgress = false;
+    setStatus("Login successful!");
+    await refreshSessions();
+  });
+
+  // Sessions changed without a user login (background token refresh,
+  // expired session removed) — re-render silently.
+  await listen("sessions-changed", async () => {
+    await refreshSessions();
+  });
+
+  await listen("auth-error", (event) => {
+    loginInProgress = false;
+    setStatus(event.payload || "Unknown error");
+  });
+
+  // The user closed the login window before it finished.
+  await listen("auth-window-closed", () => {
+    if (loginInProgress) {
+      loginInProgress = false;
+      setStatus("Login cancelled");
+    }
+  });
+
+  await listen("launch-status", (event) => {
+    setStatus(event.payload || "");
+  });
+
+  // Credentials were saved — re-check whether any fell back to a file.
+  await listen("credential-storage-changed", async () => {
+    await refreshStorageStatus();
+  });
+
+  setStatus("Ready");
 
   // --- Load persisted config ---
   try {
@@ -68,8 +119,28 @@ async function init() {
   // --- Load existing sessions ---
   await refreshSessions();
 
+  // --- Show any notices from the background startup refresh that were
+  // emitted before our listeners existed ---
+  try {
+    const notices = await invoke("take_startup_notices");
+    if (notices.length > 0) setStatus(notices[notices.length - 1]);
+  } catch (err) {
+    console.warn("Could not load startup notices:", err);
+  }
+
+  // --- Warn if credentials are not in the OS keyring ---
+  await refreshStorageStatus();
+
   // --- Bind event listeners ---
   $settingsBtn.addEventListener("click", toggleSettings);
+  $storageRetry.addEventListener("click", handleStorageRetry);
+  document
+    .getElementById("jre-update-btn")
+    .addEventListener("click", handleJreUpdate);
+  document.getElementById("storage-dismiss").addEventListener("click", () => {
+    dismissedStorageWarning = lastStorageWarning;
+    $storageBanner.classList.add("hidden");
+  });
   $closeAfterLaunch.addEventListener("change", onCloseAfterLaunchChange);
 
   $playBtn.addEventListener("click", handleLaunch);
@@ -77,6 +148,15 @@ async function init() {
   // --- News carousel arrow buttons ---
   $newsArrowLeft.addEventListener("click", () => scrollNews(-1));
   $newsArrowRight.addEventListener("click", () => scrollNews(1));
+
+  // --- Clamp carousel scroll on window resize ---
+  window.addEventListener("resize", () => {
+    const maxIndex = Math.max(0, newsItemCount - visibleCardCount());
+    if (newsScrollIndex > maxIndex) {
+      newsScrollIndex = maxIndex;
+    }
+    applyNewsScroll();
+  });
 
   // --- Arrow key navigation for news carousel ---
   document.addEventListener("keydown", (e) => {
@@ -91,27 +171,10 @@ async function init() {
     }
   });
 
-  // --- Listen for auth-success from Tauri backend ---
-  await listen("auth-success", async () => {
-    setStatus("Login successful!");
-    await refreshSessions();
-  });
-
-  // --- Listen for auth-error from Tauri backend ---
-  await listen("auth-error", (event) => {
-    setStatus(event.payload || "Unknown error");
-  });
-
-  // --- Listen for launch progress updates from backend ---
-  await listen("launch-status", (event) => {
-    setStatus(event.payload || "");
-  });
-
-  setStatus("Ready");
-
   // --- Load news and PSA (non-blocking) ---
   fetchNews();
   fetchPsa();
+  checkJreUpdate();
 }
 
 // ============================================================
@@ -170,8 +233,6 @@ function resolveCharacterForUser(sub) {
 /** Select a session by its user sub id and persist choice */
 function selectAccount(sub) {
   selectedUserId = sub;
-  selectedCharacterId = null;
-
   selectedCharacterId = resolveCharacterForUser(sub);
 
   saveConfig();
@@ -199,8 +260,10 @@ function selectCharacter(accountId) {
 async function handleSignIn() {
   try {
     setStatus("Opening login…");
+    loginInProgress = true;
     await invoke("start_login");
   } catch (err) {
+    loginInProgress = false;
     console.error("Login error:", err);
     setStatus("Login failed: " + err);
   }
@@ -228,28 +291,22 @@ async function handleLaunch() {
   }
 
   // Resolve selected character (fall back to first)
-  let charId = selectedCharacterId;
-  let displayName = "";
-  if (!charId || session.accounts.length === 0) {
+  if (!selectedCharacterId || session.accounts.length === 0) {
     setStatus("No character available");
     return;
   }
-  {
-    const char =
-      session.accounts.find((a) => a.account_id === charId) ||
-      session.accounts[0];
-    charId = char.account_id;
-    displayName = char.display_name;
-  }
+  const charId = (
+    session.accounts.find((a) => a.account_id === selectedCharacterId) ||
+    session.accounts[0]
+  ).account_id;
 
   try {
     setStatus("Launching RuneLite…");
     $playBtn.disabled = true;
 
     await invoke("launch_runelite", {
-      sessionId: session.session_id,
+      sub: session.sub,
       characterId: charId,
-      displayName: displayName,
     });
 
     setStatus("Game launched!");
@@ -302,7 +359,7 @@ function renderAccounts() {
   if (sessions.length === 0) {
     $accountsArea.innerHTML = `
       <button id="sign-in-btn" class="sign-in-btn">
-        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" style="vertical-align:middle;margin-right:6px;">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" class="sign-in-icon">
           <path d="M10 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-6 8a6 6 0 0 1 12 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
         </svg>
         Sign In with Jagex Account
@@ -326,7 +383,7 @@ function renderAccounts() {
   let html = `<div class="account-bar">`;
 
   // Account picker
-  html += `<div class="account-bar-avatar">${initial}</div>`;
+  html += `<div class="account-bar-avatar">${escapeHtml(initial)}</div>`;
   if (sessions.length > 1) {
     let accountOptions = "";
     for (const session of sessions) {
@@ -360,7 +417,7 @@ function renderAccounts() {
   }
 
   // Spacer
-  html += `<div style="flex:1;"></div>`;
+  html += `<div class="flex-spacer"></div>`;
 
   // Add account button
   html += `<button class="account-bar-add" id="add-account-btn" title="Add another account">+</button>`;
@@ -419,6 +476,148 @@ function setStatus(msg) {
 }
 
 // ============================================================
+// Java runtime updates
+// ============================================================
+// Only relevant when PortalNexus downloaded its own JRE (no system Java);
+// the backend returns null otherwise.
+
+/** Show the "Update Java" option if a newer bundled JRE is available. */
+async function checkJreUpdate() {
+  try {
+    const latest = await invoke("check_jre_update");
+    if (latest) {
+      document.getElementById("jre-update-text").textContent =
+        `Java runtime update available (${latest})`;
+      document.getElementById("jre-update").classList.remove("hidden");
+      setStatus("Java runtime update available — see Settings");
+    }
+  } catch (err) {
+    console.warn("Could not check for Java updates:", err);
+  }
+}
+
+/** Download and install the latest bundled JRE. */
+async function handleJreUpdate() {
+  const btn = document.getElementById("jre-update-btn");
+  btn.disabled = true;
+  $playBtn.disabled = true;
+  setStatus("Updating Java runtime…");
+  try {
+    const version = await invoke("update_jre");
+    document.getElementById("jre-update").classList.add("hidden");
+    setStatus(`Java runtime updated to ${version}`);
+  } catch (err) {
+    console.error("Java update failed:", err);
+    setStatus("Java update failed: " + err);
+  } finally {
+    btn.disabled = false;
+    updatePlayButton();
+  }
+}
+
+// ============================================================
+// Credential storage warning
+// ============================================================
+
+/** Join names as "A", "A and B", "A, B and C". */
+function joinNames(names) {
+  if (names.length <= 1) return names.join("");
+  return names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+}
+
+/** Build one warning paragraph (DOM nodes only — no innerHTML). */
+function storageMessage(title, body, reasons) {
+  const p = document.createElement("div");
+  const strong = document.createElement("strong");
+  strong.textContent = title + " ";
+  p.append(strong, body);
+  const unique = [...new Set(reasons.filter(Boolean))];
+  if (unique.length > 0) {
+    const reason = document.createElement("div");
+    reason.className = "storage-banner-reason";
+    reason.textContent = "Reason: " + unique.join("; ");
+    p.append(reason);
+  }
+  return p;
+}
+
+/** Show or hide the keyring-fallback warning for the given status. */
+function renderStorageStatus(status) {
+  const inFile = status?.in_file ?? [];
+  const unreadable = status?.unreadable ?? [];
+  if (inFile.length === 0 && unreadable.length === 0) {
+    lastStorageWarning = null;
+    $storageBanner.classList.add("hidden");
+    return;
+  }
+
+  const signature = JSON.stringify([inFile, unreadable]);
+  lastStorageWarning = signature;
+  if (signature === dismissedStorageWarning) return;
+
+  const messages = [];
+  if (inFile.length > 0) {
+    const names = joinNames(inFile.map((i) => i.display_name));
+    messages.push(
+      storageMessage(
+        "Login saved without keyring protection.",
+        `Your system keyring couldn't be used, so the login for ${names} ` +
+          `is saved unencrypted in ${status.credentials_path}. Other programs ` +
+          `running as your user could read it. ${status.hint}`,
+        inFile.map((i) => i.reason),
+      ),
+    );
+  }
+  if (unreadable.length > 0) {
+    const names = joinNames(unreadable.map((i) => i.display_name));
+    const verb = unreadable.length === 1 ? "isn't" : "aren't";
+    messages.push(
+      storageMessage(
+        "Couldn't read a saved login.",
+        `The login for ${names} couldn't be read from your keyring ` +
+          `(it may be locked, or access was denied), so it ${verb} shown. ` +
+          status.hint,
+        unreadable.map((i) => i.reason),
+      ),
+    );
+  }
+
+  $storageMessages.replaceChildren(...messages);
+  $storageBanner.classList.remove("hidden");
+}
+
+/** Fetch the credential storage status and update the warning. */
+async function refreshStorageStatus() {
+  try {
+    renderStorageStatus(await invoke("get_credential_storage_status"));
+  } catch (err) {
+    console.warn("Could not get credential storage status:", err);
+  }
+}
+
+/** Retry the keyring and report the outcome. */
+async function handleStorageRetry() {
+  $storageRetry.disabled = true;
+  setStatus("Retrying system keyring…");
+  try {
+    const status = await invoke("retry_secure_storage");
+    dismissedStorageWarning = null;
+    renderStorageStatus(status);
+    const ok = status.in_file.length === 0 && status.unreadable.length === 0;
+    setStatus(
+      ok
+        ? "Logins are now stored in your system keyring"
+        : "System keyring still unavailable",
+    );
+  } catch (err) {
+    console.error("Keyring retry failed:", err);
+    setStatus("Keyring retry failed: " + err);
+  } finally {
+    $storageRetry.disabled = false;
+  }
+}
+
+// ============================================================
 // Helpers
 // ============================================================
 
@@ -459,7 +658,7 @@ const NEWS_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours
 function showNewsSkeletons() {
   let html = "";
   for (let i = 0; i < 6; i++) {
-    html += `<div class="news-skeleton" style="height:200px;"><div class="news-skeleton-shimmer"></div></div>`;
+    html += `<div class="news-skeleton"><div class="news-skeleton-shimmer"></div></div>`;
   }
   $newsGrid.innerHTML = html;
 }
@@ -500,7 +699,7 @@ function parseNewsRss(xmlString) {
 function renderNewsItems(items) {
   if (!items || items.length === 0) {
     $newsGrid.innerHTML =
-      '<div style="color:var(--text-muted);font-size:0.85rem;padding:8px 0;">No news available.</div>';
+      '<div class="news-message">No news available.</div>';
     newsItemCount = 0;
     newsScrollIndex = 0;
     updateNewsArrows();
@@ -626,7 +825,7 @@ async function fetchNews() {
   } catch (err) {
     console.error("Failed to fetch news:", err);
     $newsGrid.innerHTML =
-      '<div style="color:var(--text-muted);font-size:0.85rem;padding:8px 0;">Could not load news.</div>';
+      '<div class="news-message">Could not load news.</div>';
   }
 }
 

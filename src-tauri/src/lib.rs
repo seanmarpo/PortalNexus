@@ -13,7 +13,7 @@ use auth::{LoginState, Session};
 use config::AppConfig;
 use log::{error, info, warn};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
@@ -23,12 +23,77 @@ use tauri::{Emitter, Manager};
 
 /// Shared state used by the auth flow and launch guard.
 pub struct AuthState {
-    /// PKCE code_verifier generated when the auth window opens.
-    pub code_verifier: Mutex<Option<String>>,
+    /// Incremented each time an auth window is opened.  Background tasks of
+    /// a login attempt only touch the auth window while their attempt is
+    /// still the current one, so a stale task from a closed window can never
+    /// navigate or close a newer one.
+    pub login_attempt: AtomicU64,
     /// In-memory cache of sessions (also persisted to disk).
     pub sessions: Mutex<Vec<Session>>,
-    /// Prevents concurrent game launches.
+    /// Prevents concurrent game launches and JRE updates.
     pub launching: AtomicBool,
+    /// Messages produced by the background startup refresh.  They are also
+    /// emitted as `auth-error` events, but the frontend may not be listening
+    /// yet, so it drains this buffer once it has finished initialising.
+    pub startup_notices: Mutex<Vec<String>>,
+    /// Serialises "mutate sessions → persist snapshot" so that saves hit the
+    /// disk in the same order as the mutations they reflect.  This is an
+    /// async mutex: it is held across the (blocking-thread) save, while the
+    /// `sessions` std mutex is only held for the in-memory update.
+    pub save_lock: tokio::sync::Mutex<()>,
+}
+
+impl AuthState {
+    /// Apply `f` to the in-memory session list, then persist a snapshot.
+    ///
+    /// The `sessions` lock is held only while `f` runs.  Keyring and file
+    /// I/O (which can block for a long time, e.g. a macOS Keychain prompt)
+    /// runs on a blocking thread, so it never stalls the async runtime or
+    /// other commands such as `get_sessions`.
+    ///
+    /// `changed_subs` lists the users whose tokens must be (re)written to
+    /// the keyring.
+    ///
+    /// Emits `credential-storage-changed` afterwards so the UI can refresh
+    /// its keyring-fallback warning.
+    async fn update_sessions<R>(
+        &self,
+        app: &tauri::AppHandle,
+        changed_subs: Vec<String>,
+        f: impl FnOnce(&mut Vec<Session>) -> R,
+    ) -> Result<R, String> {
+        let _save_guard = self.save_lock.lock().await;
+        let (result, snapshot) = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|e| format!("Mutex poisoned: {e}"))?;
+            let result = f(&mut sessions);
+            (result, sessions.clone())
+        };
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            credentials::save_sessions(&snapshot, &changed_subs)
+        })
+        .await
+        .map_err(|e| format!("Session save task failed: {e}"));
+        let _ = app.emit("credential-storage-changed", ());
+        saved??;
+        Ok(result)
+    }
+}
+
+/// Delete a user's tokens from the keyring on a blocking thread (best-effort).
+async fn delete_tokens_in_background(sub: String) {
+    let result = tauri::async_runtime::spawn_blocking({
+        let sub = sub.clone();
+        move || keyring_store::delete_tokens(&sub)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Failed to delete keyring tokens for {sub}: {e}"),
+        Err(e) => warn!("Keyring delete task failed for {sub}: {e}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -36,8 +101,9 @@ pub struct AuthState {
 // ---------------------------------------------------------------------------
 
 /// A session as seen by the frontend — contains only what the UI needs.
-/// Sensitive tokens (`access_token`, `id_token`, `refresh_token`) are
-/// deliberately excluded so they are never exposed to the WebView.
+/// Credentials (the OAuth tokens *and* the game `session_id`, which is what
+/// RuneLite logs in with) are deliberately excluded so they are never
+/// exposed to the WebView; the backend looks them up by `sub` instead.
 #[derive(Debug, Clone, Serialize)]
 struct FrontendSession {
     /// Unique user identifier (the JWT `sub` claim).
@@ -46,8 +112,6 @@ struct FrontendSession {
     pub user: auth::User,
     /// Game accounts linked to this user.
     pub accounts: Vec<auth::Account>,
-    /// Game-session ID used to launch the client.
-    pub session_id: String,
 }
 
 impl FrontendSession {
@@ -56,7 +120,6 @@ impl FrontendSession {
             sub: session.tokens.sub.clone(),
             user: session.user.clone(),
             accounts: session.accounts.clone(),
-            session_id: session.session_id.clone(),
         }
     }
 }
@@ -65,8 +128,26 @@ impl FrontendSession {
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-/// Emit an auth error to the frontend and close the auth window.
-fn auth_fail(handle: &tauri::AppHandle, msg: impl Into<String>) {
+/// Whether `attempt` is still the current login attempt.
+fn is_current_attempt(handle: &tauri::AppHandle, attempt: u64) -> bool {
+    handle
+        .state::<AuthState>()
+        .login_attempt
+        .load(Ordering::SeqCst)
+        == attempt
+}
+
+/// Emit an auth error to the frontend and close the auth window — but only
+/// if `attempt` is still the current login attempt, so a stale task from a
+/// closed window never closes a newer one or shows a misleading error.
+fn auth_fail(handle: &tauri::AppHandle, attempt: u64, msg: impl Into<String>) {
+    if !is_current_attempt(handle, attempt) {
+        warn!(
+            "Ignoring failure from a superseded login attempt: {}",
+            msg.into()
+        );
+        return;
+    }
     let _ = handle.emit("auth-error", msg.into());
     if let Some(w) = handle.get_webview_window("auth") {
         let _ = w.close();
@@ -91,33 +172,25 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    // 1. Generate PKCE pair + state
+    // 1. Generate PKCE pair + state.  All per-attempt secrets live in this
+    //    attempt's `LoginState`, captured only by this window's closure.
     let verifier = auth::generate_code_verifier();
     let challenge = auth::code_challenge(&verifier);
-    let state = auth::random_state();
+    let expected_state = auth::random_state();
+    let login_state: Arc<Mutex<LoginState>> = LoginState::new(verifier);
+    let attempt = app
+        .state::<AuthState>()
+        .login_attempt
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
 
-    // 2. Store verifier in app state
-    {
-        let auth_state = app.state::<AuthState>();
-        let mut v = auth_state
-            .code_verifier
-            .lock()
-            .map_err(|e| format!("Mutex poisoned: {e}"))?;
-        *v = Some(verifier);
-    }
+    // 2. Build auth URL
+    let url = auth::build_auth_url(&challenge, &expected_state);
+    info!("Opening auth window (attempt {attempt})");
 
-    // 3. Build auth URL
-    let url = auth::build_auth_url(&challenge, &state);
-    info!("Opening auth window");
-
-    // 4. Shared login state between the two redirect interceptions
-    let login_state: Arc<Mutex<LoginState>> = LoginState::new();
-
-    // 5. Create auth window
     let app_handle = app.clone();
-    let login_state_clone = Arc::clone(&login_state);
 
-    let _auth_window = tauri::WebviewWindowBuilder::new(
+    let window = tauri::WebviewWindowBuilder::new(
         &app,
         "auth",
         tauri::WebviewUrl::External(url.parse().map_err(|e| format!("Invalid auth URL: {e}"))?),
@@ -129,105 +202,112 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
         let url_str = nav_url.as_str();
 
         // ── Step 1: intercept the login redirect ──────────────────────
-        // URL starts with the configured redirect URI
         if url_str.starts_with(jagex_env::REDIRECT) {
             info!("[auth step 1] Intercepted login redirect");
+            let parsed = nav_url;
 
-            let parsed = match url::Url::parse(url_str) {
-                Ok(u) => u,
-                Err(e) => {
-                    error!("Failed to parse redirect URL: {e}");
-                    auth_fail(&app_handle, format!("Login failed: {e}"));
-                    return false;
-                }
-            };
+            // Surface an explicit OAuth error (e.g. user cancelled) if present.
+            if let Some((_, err)) = parsed.query_pairs().find(|(k, _)| k == "error") {
+                let desc = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "error_description")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_else(|| err.to_string());
+                error!("[auth step 1] Authorization server returned error: {err} ({desc})");
+                auth_fail(&app_handle, attempt, format!("Login failed: {desc}"));
+                return false;
+            }
 
-            // Extract `code` from query params
-            let code = parsed
+            // Validate the OAuth `state` to make sure this redirect belongs
+            // to the request we started (CSRF protection).
+            let returned_state = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.to_string());
+            if returned_state.as_deref() != Some(expected_state.as_str()) {
+                error!("[auth step 1] OAuth state mismatch in login redirect");
+                auth_fail(
+                    &app_handle,
+                    attempt,
+                    "Login failed due to a session mismatch. Please try again.",
+                );
+                return false;
+            }
+
+            let Some(code) = parsed
                 .query_pairs()
                 .find(|(k, _)| k == "code")
-                .map(|(_, v)| v.to_string());
+                .map(|(_, v)| v.to_string())
+            else {
+                error!("[auth step 1] No auth code in redirect URL");
+                auth_fail(&app_handle, attempt, "Login failed: no auth code received");
+                return false;
+            };
 
-            let code = match code {
-                Some(c) => c,
-                None => {
-                    error!("[auth step 1] No auth code in redirect URL");
-                    auth_fail(&app_handle, "Login failed: no auth code received".to_string());
+            // Take the verifier: a code can only be exchanged once, so a
+            // repeated redirect is ignored.
+            let verifier = match login_state.lock() {
+                Ok(mut ls) => ls.code_verifier.take(),
+                Err(e) => {
+                    error!("[auth step 1] Login state mutex poisoned: {e}");
+                    auth_fail(&app_handle, attempt, format!("Internal error: {e}"));
                     return false;
                 }
             };
-
-            // Grab the verifier
-            let verifier = {
-                let auth_state = app_handle.state::<AuthState>();
-                let mut v = match auth_state.code_verifier.lock() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("[auth step 1] Code verifier mutex poisoned: {e}");
-                        auth_fail(&app_handle, format!("Internal error: {e}"));
-                        return false;
-                    }
-                };
-                v.take()
-            };
-
-            let verifier = match verifier {
-                Some(v) => v,
-                None => {
-                    error!("[auth step 1] No code_verifier available");
-                    auth_fail(&app_handle, "Login failed: missing code verifier".to_string());
-                    return false;
-                }
+            let Some(verifier) = verifier else {
+                warn!("[auth step 1] Login redirect seen again — ignoring");
+                return false;
             };
 
             let handle = app_handle.clone();
-            let ls = Arc::clone(&login_state_clone);
+            let ls = Arc::clone(&login_state);
 
             // Exchange the code for tokens, then navigate to consent
             tauri::async_runtime::spawn(async move {
-                match auth::exchange_code(&code, &verifier).await {
-                    Ok(tokens) => {
-                        info!(
-                            "[auth step 1] Token exchange succeeded for sub={}",
-                            tokens.sub
-                        );
-
-                        // Generate nonce for consent request
-                        let nonce = uuid_v4();
-
-                        // Build consent URL
-                        let consent_url = auth::build_consent_url(&tokens.id_token, &nonce);
-                        info!("[auth step 2] Navigating to consent URL");
-
-                        // Store tokens + nonce for step 2
-                        match ls.lock() {
-                            Ok(mut state) => {
-                                state.tokens = Some(tokens);
-                                state.nonce = Some(nonce);
-                            }
-                            Err(e) => {
-                                error!("[auth step 1] Login state mutex poisoned: {e}");
-                                auth_fail(&handle, format!("Internal error: {e}"));
-                                return;
-                            }
-                        }
-
-                        // Navigate the auth window to the consent page
-                        if let Some(w) = handle.get_webview_window("auth") {
-                            match consent_url.parse::<tauri::Url>() {
-                                Ok(url) => {
-                                    let _ = w.navigate(url);
-                                }
-                                Err(e) => {
-                                    error!("[auth step 2] Failed to parse consent URL: {e}");
-                                    auth_fail(&handle, format!("Internal error: {e}"));
-                                }
-                            }
-                        }
-                    }
+                let tokens = match auth::exchange_code(&code, &verifier).await {
+                    Ok(tokens) => tokens,
                     Err(e) => {
                         error!("[auth step 1] Token exchange failed: {e}");
-                        auth_fail(&handle, e);
+                        auth_fail(&handle, attempt, e);
+                        return;
+                    }
+                };
+                info!("[auth step 1] Token exchange succeeded for sub={}", tokens.sub);
+
+                let nonce = uuid_v4();
+                let consent_url = auth::build_consent_url(&tokens.id_token, &nonce);
+
+                // Store tokens + nonce for step 2
+                match ls.lock() {
+                    Ok(mut state) => {
+                        state.tokens = Some(tokens);
+                        state.nonce = Some(nonce);
+                    }
+                    Err(e) => {
+                        error!("[auth step 1] Login state mutex poisoned: {e}");
+                        auth_fail(&handle, attempt, format!("Internal error: {e}"));
+                        return;
+                    }
+                }
+
+                // The window may have been closed (and possibly reopened for
+                // a new attempt) while the exchange was in flight.
+                if !is_current_attempt(&handle, attempt) {
+                    warn!("[auth step 1] Login attempt {attempt} was superseded — not continuing");
+                    return;
+                }
+                let Some(w) = handle.get_webview_window("auth") else {
+                    info!("[auth step 1] Auth window was closed — login abandoned");
+                    return;
+                };
+                info!("[auth step 2] Navigating to consent URL");
+                match consent_url.parse::<tauri::Url>() {
+                    Ok(url) => {
+                        let _ = w.navigate(url);
+                    }
+                    Err(e) => {
+                        error!("[auth step 2] Failed to parse consent URL: {e}");
+                        auth_fail(&handle, attempt, format!("Internal error: {e}"));
                     }
                 }
             });
@@ -236,79 +316,48 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
         }
 
         // ── Step 2: intercept the consent redirect to localhost ───────
-        if url_str.starts_with("http://localhost") {
+        // Compare the parsed scheme + host exactly so look-alike hosts such
+        // as `http://localhost.example.com` are not treated as the redirect.
+        if nav_url.scheme() == "http" && nav_url.host_str() == Some("localhost") {
             info!("[auth step 2] Intercepted consent redirect");
-
-            let parsed = match url::Url::parse(url_str) {
-                Ok(u) => u,
-                Err(e) => {
-                    error!("Failed to parse consent redirect URL: {e}");
-                    auth_fail(&app_handle, format!("Login failed: {e}"));
-                    return false;
-                }
-            };
 
             // The consent response uses response_type "id_token code"
             // which puts parameters in the URL fragment: #id_token=…&code=…
-            let fragment = parsed.fragment().unwrap_or("");
-            let frag_params: Vec<(String, String)> =
-                url::form_urlencoded::parse(fragment.as_bytes())
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-
-            let consent_id_token = frag_params
-                .iter()
+            // Query params are checked as a fallback.
+            let fragment = nav_url.fragment().unwrap_or("");
+            let consent_id_token = url::form_urlencoded::parse(fragment.as_bytes())
                 .find(|(k, _)| k == "id_token")
-                .map(|(_, v)| v.clone());
+                .or_else(|| nav_url.query_pairs().find(|(k, _)| k == "id_token"))
+                .map(|(_, v)| v.into_owned());
 
-            // Also check query params as fallback
-            let consent_id_token = consent_id_token.or_else(|| {
-                parsed
-                    .query_pairs()
-                    .find(|(k, _)| k == "id_token")
-                    .map(|(_, v)| v.to_string())
-            });
-
-            let consent_id_token = match consent_id_token {
-                Some(t) => t,
-                None => {
-                    // The step-1 id_token is NOT accepted by the game-session
-                    // API, so there is no viable fallback here.  Fail fast.
-                    error!("[auth step 2] No id_token in consent redirect (fragment may have been stripped by WebView)");
-                    auth_fail(&app_handle, "Login failed: consent token not received. Please try again.".to_string());
-                    return false;
-                }
+            let Some(consent_id_token) = consent_id_token else {
+                // The step-1 id_token is NOT accepted by the game-session
+                // API, so there is no viable fallback here.  Fail fast.
+                error!("[auth step 2] No id_token in consent redirect (fragment may have been stripped by WebView)");
+                auth_fail(&app_handle, attempt, "Login failed: consent token not received. Please try again.");
+                return false;
             };
 
-            // Grab login state (tokens + nonce)
-            let (tokens, nonce) = match login_state_clone.lock() {
-                Ok(ls) => (ls.tokens.clone(), ls.nonce.clone()),
+            // Take tokens + nonce so the login can only complete once even
+            // if the redirect is seen twice.
+            let (tokens, nonce) = match login_state.lock() {
+                Ok(mut ls) => (ls.tokens.take(), ls.nonce.take()),
                 Err(e) => {
                     error!("[auth step 2] Login state mutex poisoned: {e}");
-                    auth_fail(&app_handle, format!("Internal error: {e}"));
+                    auth_fail(&app_handle, attempt, format!("Internal error: {e}"));
                     return false;
                 }
             };
 
-            let tokens = match tokens {
-                Some(t) => t,
-                None => {
-                    error!("[auth step 2] No tokens from step 1");
-                    auth_fail(&app_handle, "Login failed: missing authentication tokens".to_string());
-                    return false;
-                }
+            let (Some(tokens), Some(nonce)) = (tokens, nonce) else {
+                error!("[auth step 2] Consent redirect without completed step 1 (or seen twice)");
+                auth_fail(&app_handle, attempt, "Login failed: missing authentication tokens");
+                return false;
             };
 
-            // Validate nonce in the consent id_token
-            if let Some(ref expected_nonce) = nonce {
-                if let Err(e) = auth::validate_id_token_nonce(&consent_id_token, expected_nonce) {
-                    error!("[auth step 2] Nonce validation failed: {e}");
-                    auth_fail(&app_handle, format!("Nonce validation failed: {e}"));
-                    return false;
-                }
-            } else {
-                error!("[auth step 2] No nonce available to validate consent id_token");
-                auth_fail(&app_handle, "Login failed: missing nonce for consent validation".to_string());
+            if let Err(e) = auth::validate_id_token_nonce(&consent_id_token, &nonce) {
+                error!("[auth step 2] Nonce validation failed: {e}");
+                auth_fail(&app_handle, attempt, e);
                 return false;
             }
 
@@ -320,34 +369,31 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
                     Ok(session) => {
                         info!("Login succeeded for user {}", session.user.display_name);
 
-                        {
-                            let auth_state = handle.state::<AuthState>();
-                            let lock_result = auth_state.sessions.lock();
-                            match lock_result {
-                                Ok(mut sessions) => {
-                                    let new_sub = session.tokens.sub.clone();
-                                    sessions.retain(|s| s.tokens.sub != new_sub);
-                                    sessions.push(session);
-                                    if let Err(e) = credentials::save_sessions(&sessions, &[new_sub]) {
-                                        error!("Failed to save session: {e}");
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Sessions mutex poisoned: {e}");
-                                    auth_fail(&handle, format!("Internal error: {e}"));
-                                }
-                            }
+                        // Save even if the attempt was superseded: the login
+                        // itself is valid and the user completed it.
+                        let new_sub = session.tokens.sub.clone();
+                        let auth_state = handle.state::<AuthState>();
+                        let saved = auth_state
+                            .update_sessions(&handle, vec![new_sub.clone()], |sessions| {
+                                sessions.retain(|s| s.tokens.sub != new_sub);
+                                sessions.push(session);
+                            })
+                            .await;
+                        if let Err(e) = saved {
+                            error!("Failed to save session: {e}");
                         }
 
                         let _ = handle.emit("auth-success", ());
 
-                        if let Some(w) = handle.get_webview_window("auth") {
-                            let _ = w.close();
+                        if is_current_attempt(&handle, attempt) {
+                            if let Some(w) = handle.get_webview_window("auth") {
+                                let _ = w.close();
+                            }
                         }
                     }
                     Err(e) => {
                         error!("Login failed: {e}");
-                        auth_fail(&handle, e);
+                        auth_fail(&handle, attempt, e);
                     }
                 }
             });
@@ -355,10 +401,31 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
             return false; // block the redirect
         }
 
-        true // allow all other navigations
+        // Only let the login window load web content.  Anything else
+        // (plain http, file:, custom schemes that hand off to other apps)
+        // is refused.  `about:`/`data:`/`blob:` are allowed because this
+        // handler also sees iframe navigations (e.g. captcha widgets).
+        // Only the scheme is logged: the URL may carry auth parameters.
+        match nav_url.scheme() {
+            "https" | "about" | "data" | "blob" => true,
+            other => {
+                warn!("[auth] Blocked navigation to a '{other}:' URL in the login window");
+                false
+            }
+        }
     })
     .build()
     .map_err(|e| format!("Failed to create auth window: {e}"))?;
+
+    // Tell the frontend when the user closes the window themselves, so it
+    // doesn't keep showing "Opening login…".  (After a success or failure
+    // the frontend has already received `auth-success` / `auth-error`.)
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) && is_current_attempt(&handle, attempt) {
+            let _ = handle.emit("auth-window-closed", ());
+        }
+    });
 
     Ok(())
 }
@@ -390,32 +457,43 @@ async fn get_sessions(state: tauri::State<'_, AuthState>) -> Result<Vec<Frontend
     Ok(sessions.iter().map(FrontendSession::from_session).collect())
 }
 
-/// Remove a session by its `sub` (unique user id).
+/// Return (and clear) any notices produced by the startup token refresh.
 #[tauri::command]
-async fn logout(sub: String, state: tauri::State<'_, AuthState>) -> Result<(), String> {
-    let mut sessions = state
-        .sessions
+async fn take_startup_notices(state: tauri::State<'_, AuthState>) -> Result<Vec<String>, String> {
+    let mut notices = state
+        .startup_notices
         .lock()
         .map_err(|e| format!("Mutex poisoned: {e}"))?;
-    let before = sessions.len();
-    sessions.retain(|s| s.tokens.sub != sub);
-    if sessions.len() == before {
-        return Err(format!("No session found with sub={sub}"));
+    Ok(std::mem::take(&mut *notices))
+}
+
+/// Remove a session by its `sub` (unique user id).
+#[tauri::command]
+async fn logout(
+    app: tauri::AppHandle,
+    sub: String,
+    state: tauri::State<'_, AuthState>,
+) -> Result<(), String> {
+    {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {e}"))?;
+        if !sessions.iter().any(|s| s.tokens.sub == sub) {
+            return Err(format!("No session found with sub={sub}"));
+        }
     }
+    state
+        .update_sessions(&app, Vec::new(), |sessions| {
+            sessions.retain(|s| s.tokens.sub != sub);
+        })
+        .await?;
     // Remove tokens from keyring (best-effort — don't fail logout if keyring errors)
-    if let Err(e) = keyring_store::delete_tokens(&sub) {
-        warn!("Failed to delete tokens from keyring for {sub}: {e}");
-    }
-    credentials::save_sessions(&sessions, &[])?;
+    delete_tokens_in_background(sub.clone()).await;
     info!("Logged out user {sub}");
     Ok(())
 }
 
-/// Download (if necessary) and launch RuneLite.
-///
-/// Guarded by an `AtomicBool` to prevent concurrent launches from rapid
-/// clicks — the frontend disables the button, but this is the definitive
-/// check on the backend side.
 /// RAII guard that resets the `launching` flag when dropped (even on panic).
 struct LaunchGuard<'a>(&'a AtomicBool);
 
@@ -425,20 +503,50 @@ impl Drop for LaunchGuard<'_> {
     }
 }
 
+/// Download (if necessary) and launch RuneLite as `character_id` of the
+/// signed-in user `sub`.
+///
+/// The session ID and character display name are looked up here rather than
+/// accepted from the frontend, so the WebView never handles the session ID
+/// and can only launch characters that belong to a signed-in account.
+///
+/// Guarded by an `AtomicBool` to prevent concurrent launches from rapid
+/// clicks — the frontend disables the button, but this is the definitive
+/// check on the backend side.
 #[tauri::command]
 async fn launch_runelite(
     app: tauri::AppHandle,
-    session_id: String,
+    sub: String,
     character_id: String,
-    display_name: String,
     state: tauri::State<'_, AuthState>,
 ) -> Result<String, String> {
     // Atomically set launching=true; if it was already true, reject.
-    if state.launching.swap(true, Ordering::SeqCst) {
+    if state
+        .launching
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return Err("A launch is already in progress".to_string());
     }
     // Guard resets launching=false when dropped, even on panic.
     let _guard = LaunchGuard(&state.launching);
+
+    let (session_id, display_name) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|e| format!("Mutex poisoned: {e}"))?;
+        let session = sessions
+            .iter()
+            .find(|s| s.tokens.sub == sub)
+            .ok_or_else(|| "Session not found \u{2014} please sign in again".to_string())?;
+        let character = session
+            .accounts
+            .iter()
+            .find(|a| a.account_id == character_id)
+            .ok_or_else(|| "That character is not linked to this account".to_string())?;
+        (session.session_id.clone(), character.display_name.clone())
+    };
 
     // Pre-launch: ensure the session's tokens are still valid.
     // If the user left the launcher open and tokens expired, this
@@ -468,7 +576,7 @@ async fn ensure_session_valid(
 
     // Check if the session exists and whether its tokens need refreshing.
     // Hold the mutex only long enough to read — not across the async call.
-    let refresh_info: Option<(String, String, String)> = {
+    let refresh_info: Option<(auth::AuthTokens, String)> = {
         let sessions = state
             .sessions
             .lock()
@@ -479,18 +587,14 @@ async fn ensure_session_valid(
             .ok_or_else(|| "Session not found \u{2014} please sign in again".to_string())?;
 
         if session.tokens.expiry <= now + threshold_ms {
-            Some((
-                session.tokens.refresh_token.clone(),
-                session.tokens.sub.clone(),
-                session.user.display_name.clone(),
-            ))
+            Some((session.tokens.clone(), session.user.display_name.clone()))
         } else {
             None // tokens still valid
         }
     };
 
     // Fast path: tokens are still valid — nothing to do.
-    let (refresh_token, sub, user_display_name) = match refresh_info {
+    let (old_tokens, user_display_name) = match refresh_info {
         Some(info) => info,
         None => return Ok(()),
     };
@@ -500,45 +604,59 @@ async fn ensure_session_valid(
     );
     let _ = app.emit("launch-status", "Refreshing session\u{2026}");
 
-    match auth::refresh_tokens(&refresh_token).await {
+    let sub = old_tokens.sub.clone();
+    match auth::refresh_tokens(&old_tokens).await {
         Ok(new_tokens) => {
             info!(
                 "Pre-launch token refresh succeeded for '{user_display_name}' (new expiry in {}s)",
                 new_tokens.expiry.saturating_sub(auth::now_millis()) / 1000
             );
-            let mut sessions = state
-                .sessions
-                .lock()
-                .map_err(|e| format!("Mutex poisoned: {e}"))?;
-            if let Some(session) = sessions.iter_mut().find(|s| s.session_id == session_id) {
-                session.tokens = new_tokens;
-            }
-            credentials::save_sessions(&sessions, &[sub])?;
+            state
+                .update_sessions(app, vec![sub], |sessions| {
+                    if let Some(session) = sessions.iter_mut().find(|s| s.session_id == session_id)
+                    {
+                        session.tokens = new_tokens;
+                    }
+                })
+                .await
+        }
+        Err(auth::RefreshError::Transient(e)) => {
+            // Network/server hiccup — keep the session.  RuneLite only needs
+            // the game session_id, which may well still be valid, so let the
+            // launch proceed rather than blocking the user.
+            warn!(
+                "Pre-launch token refresh for '{user_display_name}' failed transiently: {e} \u{2014} launching with existing session"
+            );
             Ok(())
         }
-        Err(e) => {
-            error!("Pre-launch token refresh failed for '{user_display_name}': {e}");
+        Err(auth::RefreshError::Rejected(e)) => {
+            error!("Pre-launch token refresh rejected for '{user_display_name}': {e}");
 
-            // Remove the dead session from state and disk.
-            {
-                let mut sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|e| format!("Mutex poisoned: {e}"))?;
-                sessions.retain(|s| s.tokens.sub != sub);
-                if let Err(save_err) = credentials::save_sessions(&sessions, &[]) {
-                    error!("Failed to save sessions after removing expired session: {save_err}");
-                }
+            // Remove the dead session from state and disk.  Match on
+            // session_id too so a concurrent re-login is not removed.
+            let removed = state
+                .update_sessions(app, Vec::new(), |sessions| {
+                    sessions.retain(|s| !(s.tokens.sub == sub && s.session_id == session_id));
+                })
+                .await;
+            if let Err(save_err) = removed {
+                error!("Failed to save sessions after removing expired session: {save_err}");
             }
 
-            // Clean up keyring tokens (best-effort).
-            if let Err(ke) = keyring_store::delete_tokens(&sub) {
-                warn!("Failed to clean up keyring tokens for {sub}: {ke}");
+            // Clean up keyring tokens (best-effort) unless the user has
+            // already signed in again with a fresh session.
+            let still_present = state
+                .sessions
+                .lock()
+                .map(|s| s.iter().any(|s| s.tokens.sub == sub))
+                .unwrap_or(true);
+            if !still_present {
+                delete_tokens_in_background(sub.clone()).await;
             }
 
             // Tell the frontend to re-fetch sessions so the dead one
             // disappears from the UI and Play is disabled.
-            let _ = app.emit("auth-success", ());
+            let _ = app.emit("sessions-changed", ());
 
             Err(format!(
                 "Session expired for '{user_display_name}' \u{2014} please sign in again"
@@ -586,8 +704,22 @@ async fn check_jre_update() -> Result<Option<String>, String> {
 }
 
 /// Update the auto-downloaded JRE to the latest version.
+///
+/// Shares the launch guard so an update can't swap the JRE out from under
+/// a RuneLite launch (and vice versa).
 #[tauri::command]
-async fn update_jre(app: tauri::AppHandle) -> Result<String, String> {
+async fn update_jre(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AuthState>,
+) -> Result<String, String> {
+    if state
+        .launching
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Can't update Java while a launch is in progress".to_string());
+    }
+    let _guard = LaunchGuard(&state.launching);
     game_manager::update_jre(&app).await
 }
 
@@ -604,10 +736,143 @@ async fn save_config(config: AppConfig) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Credential storage status
+// ---------------------------------------------------------------------------
+
+/// An account whose tokens are not safely in the OS keyring.
+#[derive(Debug, Serialize)]
+struct StorageIssue {
+    display_name: String,
+    reason: String,
+}
+
+/// Where credentials are stored, so the UI can warn about keyring fallbacks.
+#[derive(Debug, Serialize)]
+struct CredentialStorageStatus {
+    /// Accounts whose tokens are stored unencrypted in `credentials.json`.
+    in_file: Vec<StorageIssue>,
+    /// Saved accounts that are unusable because their tokens could not be
+    /// read from the keyring (locked, access denied…).
+    unreadable: Vec<StorageIssue>,
+    /// What the user can do about it on this OS.
+    hint: String,
+    /// Path of the credentials file.
+    credentials_path: String,
+}
+
+fn credential_storage_status(state: &AuthState) -> Result<CredentialStorageStatus, String> {
+    let report = credentials::storage_report();
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|e| format!("Mutex poisoned: {e}"))?;
+    let name_of = |sub: &str| {
+        sessions
+            .iter()
+            .find(|s| s.tokens.sub == sub)
+            .map(|s| s.user.display_name.clone())
+    };
+    Ok(CredentialStorageStatus {
+        in_file: report
+            .in_file
+            .into_iter()
+            .filter_map(|(sub, reason)| {
+                name_of(&sub).map(|display_name| StorageIssue {
+                    display_name,
+                    reason,
+                })
+            })
+            .collect(),
+        unreadable: report
+            .unreadable
+            .into_iter()
+            .map(|(display_name, reason)| StorageIssue {
+                display_name,
+                reason,
+            })
+            .collect(),
+        hint: keyring_store::platform_hint().to_string(),
+        credentials_path: credentials::credentials_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    })
+}
+
+/// Report whether any credentials are stored outside the OS keyring.
+#[tauri::command]
+async fn get_credential_storage_status(
+    state: tauri::State<'_, AuthState>,
+) -> Result<CredentialStorageStatus, String> {
+    credential_storage_status(&state)
+}
+
+/// Retry the OS keyring: re-read accounts whose tokens could not be read at
+/// startup, and move any file-stored tokens into the keyring.
+#[tauri::command]
+async fn retry_secure_storage(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AuthState>,
+) -> Result<CredentialStorageStatus, String> {
+    info!("User requested a keyring retry");
+    let recovered = tauri::async_runtime::spawn_blocking(credentials::retry_preserved)
+        .await
+        .map_err(|e| format!("Keyring retry task failed: {e}"))?;
+    let recovered_any = !recovered.is_empty();
+
+    // Saving retries the keyring for every session whose tokens are not in
+    // it yet; recovered sessions are added unless the user has signed in to
+    // the same account again in the meantime.
+    state
+        .update_sessions(&app, Vec::new(), |sessions| {
+            for session in recovered {
+                if !sessions.iter().any(|s| s.tokens.sub == session.tokens.sub) {
+                    sessions.push(session);
+                }
+            }
+        })
+        .await?;
+
+    if recovered_any {
+        let _ = app.emit("sessions-changed", ());
+    }
+    credential_storage_status(&state)
+}
+
+// ---------------------------------------------------------------------------
 // URL opening
 // ---------------------------------------------------------------------------
 
-/// Open an HTTPS URL in the user's default browser.
+/// Hosts (and their subdomains) `open_url` may open.  The UI only opens
+/// news articles, so anything else is refused: if the webview were ever
+/// compromised, this keeps `open_url` from being used to send data to an
+/// arbitrary site.
+const OPEN_URL_ALLOWED_HOSTS: &[&str] = &["runescape.com", "jagex.com"];
+
+/// Validate a URL for `open_url`: HTTPS, no credentials, allowed host.
+/// Returns the normalised URL string to hand to the OS.
+fn validate_open_url(raw: &str) -> Result<String, String> {
+    let url = url::Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
+    if url.scheme() != "https" {
+        return Err("Only HTTPS URLs are supported".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URLs with credentials are not supported".into());
+    }
+    let host = match url.host() {
+        Some(url::Host::Domain(h)) => h.to_ascii_lowercase(),
+        _ => return Err("URL host is not allowed".into()),
+    };
+    let allowed = OPEN_URL_ALLOWED_HOSTS
+        .iter()
+        .any(|a| host == *a || host.ends_with(&format!(".{a}")));
+    if !allowed {
+        warn!("Refusing to open URL with disallowed host: {host}");
+        return Err("URL host is not allowed".into());
+    }
+    Ok(url.into())
+}
+
+/// Open an allow-listed HTTPS URL in the user's default browser.
 ///
 /// We use direct process spawning rather than `tauri-plugin-opener` because
 /// the plugin delegates to the `open` crate, which captures stderr and checks
@@ -619,9 +884,7 @@ async fn save_config(config: AppConfig) -> Result<(), String> {
 /// harmless system warnings to the user.
 #[tauri::command]
 async fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Only HTTPS URLs are supported".into());
-    }
+    let url = validate_open_url(&url)?;
     open_url_platform(&url)
 }
 
@@ -645,7 +908,6 @@ fn open_url_platform(url: &str) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn open_url_platform(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
     // Prefer `gio open` — GLib/GIO is always present because Tauri depends on
     // WebKitGTK which pulls in GTK/GLib.  Fall back to xdg-open for the rare
     // case where gio is somehow unavailable.
@@ -659,63 +921,17 @@ fn open_url_platform(url: &str) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        // When running inside an AppImage, the runtime modifies
-        // LD_LIBRARY_PATH, GIO_MODULE_DIR, and other env vars to point at
-        // bundled libraries.  System tools like `gio` and `xdg-open` break
-        // when they load the wrong libraries.  Restore the pre-AppImage
-        // environment so the opener works against system libs.
-        if std::env::var_os("APPIMAGE").is_some() {
-            // Restore original LD_LIBRARY_PATH (AppImage saves it).
-            match std::env::var_os("LD_LIBRARY_PATH_ORIG") {
-                Some(orig) => {
-                    command.env("LD_LIBRARY_PATH", orig);
-                }
-                None => {
-                    command.env_remove("LD_LIBRARY_PATH");
-                }
-            }
-            command.env_remove("GIO_MODULE_DIR");
-            command.env_remove("APPIMAGE");
-            command.env_remove("APPDIR");
-            command.env_remove("OWD");
-            // Restore original PATH if AppImage modified it.
-            if let Some(orig) = std::env::var_os("PATH_ORIG") {
-                command.env("PATH", orig);
-            }
-        }
+        // When running inside an AppImage, restore the pre-AppImage
+        // environment so system tools load the correct libraries.
+        crate::paths::strip_appimage_env(&mut command);
 
         match command.spawn() {
-            Ok(mut child) => {
-                // Wait briefly to see if the command exits with an error.
-                // xdg-open and gio typically exit quickly after delegating to a
-                // browser.  If the process is still running after the deadline
-                // we assume it succeeded (some implementations block until the
-                // browser closes).
-                let deadline = Instant::now() + Duration::from_secs(3);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) if status.success() => return Ok(()),
-                        Ok(Some(status)) => {
-                            last_err = format!("{cmd} exited with {status}");
-                            break; // try next strategy
-                        }
-                        Ok(None) => {
-                            if Instant::now() >= deadline {
-                                // Still running — most likely working. Reap in
-                                // the background so we don't leak a zombie.
-                                std::thread::spawn(move || {
-                                    let _ = child.wait();
-                                });
-                                return Ok(());
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        Err(e) => {
-                            last_err = format!("{cmd}: {e}");
-                            break;
-                        }
-                    }
-                }
+            Ok(child) => {
+                // Reap in a background thread so we don't leak a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait_with_output();
+                });
+                return Ok(());
             }
             Err(e) => {
                 last_err = format!("{cmd}: {e}");
@@ -772,11 +988,12 @@ async fn refresh_expiring_sessions(app: tauri::AppHandle) {
     let threshold_ms: u64 = 60 * 1000; // refresh if <60 s remaining
 
     // Identify sessions needing refresh and spawn parallel tasks
-    let mut refresh_tasks: Vec<(
+    type RefreshTask = (
         usize,
         String,
-        tauri::async_runtime::JoinHandle<Result<auth::AuthTokens, String>>,
-    )> = Vec::new();
+        tauri::async_runtime::JoinHandle<Result<auth::AuthTokens, auth::RefreshError>>,
+    );
+    let mut refresh_tasks: Vec<RefreshTask> = Vec::new();
 
     let mut updated_sessions = sessions;
 
@@ -800,10 +1017,10 @@ async fn refresh_expiring_sessions(app: tauri::AppHandle) {
             session.user.display_name
         );
 
-        let refresh_token = session.tokens.refresh_token.clone();
+        let old_tokens = session.tokens.clone();
         let display_name = session.user.display_name.clone();
         let handle =
-            tauri::async_runtime::spawn(async move { auth::refresh_tokens(&refresh_token).await });
+            tauri::async_runtime::spawn(async move { auth::refresh_tokens(&old_tokens).await });
         refresh_tasks.push((idx, display_name, handle));
     }
 
@@ -814,7 +1031,7 @@ async fn refresh_expiring_sessions(app: tauri::AppHandle) {
     // Await all refresh results
     let mut refreshed_subs: Vec<String> = Vec::new();
     let mut refresh_failures: Vec<String> = Vec::new();
-    let mut failed_subs: Vec<String> = Vec::new();
+    let mut failed_sessions: Vec<(String, String)> = Vec::new(); // (sub, session_id)
 
     for (idx, display_name, handle) in refresh_tasks {
         match handle.await {
@@ -826,70 +1043,87 @@ async fn refresh_expiring_sessions(app: tauri::AppHandle) {
                 updated_sessions[idx].tokens = new_tokens;
                 refreshed_subs.push(updated_sessions[idx].tokens.sub.clone());
             }
-            Ok(Err(e)) => {
-                warn!("Token refresh failed for '{display_name}': {e} — removing session");
-                failed_subs.push(updated_sessions[idx].tokens.sub.clone());
+            Ok(Err(auth::RefreshError::Rejected(e))) => {
+                warn!("Token refresh rejected for '{display_name}': {e} — removing session");
+                failed_sessions.push((
+                    updated_sessions[idx].tokens.sub.clone(),
+                    updated_sessions[idx].session_id.clone(),
+                ));
                 refresh_failures.push(display_name);
             }
+            Ok(Err(auth::RefreshError::Transient(e))) => {
+                // Offline / server error — keep the session and retry next time.
+                warn!(
+                    "Token refresh for '{display_name}' failed transiently: {e} — keeping session"
+                );
+            }
             Err(e) => {
-                error!("Token refresh task panicked for '{display_name}': {e}");
-                failed_subs.push(updated_sessions[idx].tokens.sub.clone());
-                refresh_failures.push(display_name);
+                // A panicked task says nothing about the token's validity.
+                error!("Token refresh task panicked for '{display_name}': {e} — keeping session");
             }
         }
     }
 
-    if !refreshed_subs.is_empty() || !failed_subs.is_empty() {
+    if !refreshed_subs.is_empty() || !failed_sessions.is_empty() {
         let state = app.state::<AuthState>();
-        match state.sessions.lock() {
-            Ok(mut lock) => {
-                // Merge refreshed tokens into the live session list.
-                // This preserves any sessions added concurrently (e.g. a new login).
+        // Merge into the *live* list rather than overwriting it, so sessions
+        // added or replaced concurrently (e.g. a new login) are preserved.
+        // Everything is matched on sub AND session_id so a concurrent
+        // re-login of the same account is never touched.
+        let saved = state
+            .update_sessions(&app, refreshed_subs.clone(), |live| {
                 for updated in &updated_sessions {
-                    if refreshed_subs.contains(&updated.tokens.sub) {
-                        if let Some(existing) =
-                            lock.iter_mut().find(|s| s.tokens.sub == updated.tokens.sub)
-                        {
-                            existing.tokens = updated.tokens.clone();
-                        }
+                    if !refreshed_subs.contains(&updated.tokens.sub) {
+                        continue;
+                    }
+                    if let Some(existing) = live.iter_mut().find(|s| {
+                        s.tokens.sub == updated.tokens.sub && s.session_id == updated.session_id
+                    }) {
+                        existing.tokens = updated.tokens.clone();
                     }
                 }
-
-                // Remove sessions whose tokens could not be refreshed.
-                if !failed_subs.is_empty() {
-                    lock.retain(|s| !failed_subs.contains(&s.tokens.sub));
-                    info!(
-                        "Removed {} session(s) with expired tokens",
-                        failed_subs.len()
-                    );
-                }
-
-                if let Err(e) = credentials::save_sessions(&lock, &refreshed_subs) {
-                    error!("Failed to save refreshed sessions: {e}");
-                }
-            }
-            Err(e) => {
-                error!("Sessions mutex poisoned during refresh write-back: {e}");
-            }
+                live.retain(|s| {
+                    !failed_sessions
+                        .iter()
+                        .any(|(sub, sid)| s.tokens.sub == *sub && s.session_id == *sid)
+                });
+            })
+            .await;
+        match saved {
+            Ok(()) if !failed_sessions.is_empty() => info!(
+                "Removed {} session(s) with expired tokens",
+                failed_sessions.len()
+            ),
+            Ok(()) => {}
+            Err(e) => error!("Failed to save refreshed sessions: {e}"),
         }
 
-        // Clean up keyring tokens for removed sessions (best-effort)
-        for sub in &failed_subs {
-            if let Err(e) = keyring_store::delete_tokens(sub) {
-                warn!("Failed to clean up keyring tokens for {sub}: {e}");
+        // Clean up keyring tokens for removed sessions (best-effort), unless
+        // the user has already signed in again with a fresh session.
+        for (sub, _) in &failed_sessions {
+            let still_present = state
+                .sessions
+                .lock()
+                .map(|s| s.iter().any(|s| s.tokens.sub == *sub))
+                .unwrap_or(true);
+            if !still_present {
+                delete_tokens_in_background(sub.clone()).await;
             }
         }
 
         // Tell the frontend to re-fetch sessions
-        let _ = app.emit("auth-success", ());
+        let _ = app.emit("sessions-changed", ());
     }
 
-    // Notify the frontend about any sessions that failed to refresh
+    // Notify the frontend about any sessions that failed to refresh.  The
+    // notice is buffered as well as emitted in case the frontend has not
+    // registered its listeners yet.
     for name in &refresh_failures {
-        let _ = app.emit(
-            "auth-error",
-            format!("Session expired for '{name}' — please sign in again"),
-        );
+        let msg = format!("Session expired for '{name}' — please sign in again");
+        if let Ok(mut notices) = app.state::<AuthState>().startup_notices.lock() {
+            notices.push(msg.clone());
+        }
+        let _ = app.emit("auth-error", msg);
     }
 }
 
@@ -912,9 +1146,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AuthState {
-            code_verifier: Mutex::new(None),
+            login_attempt: AtomicU64::new(0),
             sessions: Mutex::new(initial_sessions),
             launching: AtomicBool::new(false),
+            startup_notices: Mutex::new(Vec::new()),
+            save_lock: tokio::sync::Mutex::new(()),
         })
         .setup(|app| {
             // Kick off background token refresh — UI loads immediately
@@ -927,6 +1163,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_login,
             get_sessions,
+            take_startup_notices,
             logout,
             launch_runelite,
             check_jre_update,
@@ -936,7 +1173,37 @@ pub fn run() {
             get_config,
             save_config,
             open_url,
+            get_credential_storage_status,
+            retry_secure_storage,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PortalNexus")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_open_url;
+
+    #[test]
+    fn open_url_allows_only_jagex_hosts() {
+        for ok in [
+            "https://secure.runescape.com/m=news/some-article?oldschool=1",
+            "https://runescape.com/",
+            "https://www.jagex.com/en-GB",
+        ] {
+            assert!(validate_open_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://secure.runescape.com/",
+            "https://evil.example/?runescape.com",
+            "https://runescape.com.evil.example/",
+            "https://evilrunescape.com/",
+            "https://user:pw@secure.runescape.com/",
+            "https://203.0.113.1/",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(validate_open_url(bad).is_err(), "{bad}");
+        }
+    }
 }

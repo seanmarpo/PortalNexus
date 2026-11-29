@@ -42,11 +42,33 @@
                     <input type="checkbox" id="close-after-launch" />
                     <span>Close launcher after starting game</span>
                 </label>
+                <div id="jre-update" class="settings-option jre-update hidden">
+                    <span id="jre-update-text"></span>
+                    <button id="jre-update-btn" class="storage-banner-btn">
+                        Update Java
+                    </button>
+                </div>
             </div>
 
             <!-- PSA banner (hidden by default) -->
             <div id="psa-banner" class="psa-banner hidden">
                 <span id="psa-text"></span>
+            </div>
+
+            <!-- Credential storage warning (hidden by default) -->
+            <div id="storage-banner" class="storage-banner hidden" role="alert">
+                <div id="storage-messages" class="storage-banner-text"></div>
+                <div class="storage-banner-actions">
+                    <button id="storage-retry" class="storage-banner-btn">Retry</button>
+                    <button
+                        id="storage-dismiss"
+                        class="storage-banner-btn storage-banner-dismiss"
+                        aria-label="Dismiss"
+                        title="Dismiss"
+                    >
+                        ✕
+                    </button>
+                </div>
             </div>
 
             <!-- Account section -->
@@ -60,7 +82,7 @@
                             height="18"
                             viewBox="0 0 20 20"
                             fill="none"
-                            style="vertical-align: middle; margin-right: 6px"
+                            class="sign-in-icon"
                         >
                             <path
                                 d="M10 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-6 8a6 6 0 0 1 12 0"

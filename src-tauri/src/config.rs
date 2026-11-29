@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Application-level configuration persisted to disk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     /// The `sub` of the currently selected user, if any.
     pub selected_user_id: Option<String>,
@@ -14,16 +14,6 @@ pub struct AppConfig {
     /// Map of user sub → last-selected character account_id.
     #[serde(default)]
     pub selected_characters: HashMap<String, String>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            selected_user_id: None,
-            close_after_launch: false,
-            selected_characters: HashMap::new(),
-        }
-    }
 }
 
 /// Full path to the config file.
