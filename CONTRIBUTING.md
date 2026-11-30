@@ -12,8 +12,8 @@
 # Use the correct Node version
 nvm use
 
-# Install JS dependencies
-npm install
+# Install JS dependencies (exact versions from package-lock.json)
+npm ci
 
 # Run in development mode
 npm run tauri dev
@@ -46,9 +46,13 @@ PortalNexus/
 │   ├── src/
 │   │   ├── lib.rs                # Tauri setup, state management, IPC commands
 │   │   ├── auth.rs               # OAuth2 PKCE, token exchange, session management
-│   │   ├── credentials.rs        # Session persistence (JSON)
+│   │   ├── credentials.rs        # Session metadata (credentials.json) + keyring fallback tracking
+│   │   ├── keyring_store.rs      # OS keyring token storage (single / chunked formats)
 │   │   ├── config.rs             # App configuration persistence
 │   │   ├── game_manager.rs       # Java discovery, RuneLite download and launch
+│   │   ├── github.rs             # GitHub Releases API client (RuneLite downloads)
+│   │   ├── http.rs               # Shared HTTP clients and timeouts
+│   │   ├── paths.rs              # Data directory and private (0600) file helpers
 │   │   ├── jagex_env.rs          # Jagex API URL constants
 │   │   └── logging.rs            # Dual-output logging (stderr + file) with rotation
 │   ├── capabilities/default.json # Tauri permissions
@@ -112,7 +116,10 @@ The GitHub Actions workflow (`.github/workflows/build.yml`) runs when a version 
 
 1. Builds the Linux AppImage on `ubuntu-24.04`
 2. Builds the macOS DMG on `macos-latest` (with ad-hoc code signing)
-3. Creates a GitHub Release with auto-generated release notes and attaches both artifacts
+3. Builds the Windows NSIS installers (x64 and ARM64) on `windows-latest`
+4. Creates a GitHub Release with auto-generated release notes, attaches all artifacts, and publishes a `SHA256SUMS` file
+
+The workflow can also be run manually from the Actions tab (`workflow_dispatch`); manual runs build artifacts but do not publish a release.
 
 Typical release flow:
 

@@ -99,13 +99,13 @@ Grab the latest release for your platform from the [releases page](https://githu
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project structure, and release workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, building, project structure, and release workflow. To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
 - [x] Jagex OAuth2 login with PKCE
 - [x] Multi-account support and session persistence
-- [x] RuneLite download and launch (macOS + Linux)
+- [x] RuneLite download and launch
 - [x] Token refresh on startup
 - [x] OSRS news feed and PSA banner
 - [x] GitHub Actions CI with automated releases
@@ -125,7 +125,7 @@ Sensitive OAuth2 tokens are stored separately in the OS keyring (macOS Keychain,
 To completely remove PortalNexus data from your system:
 1. Uninstall the app.
 2. Delete `~/.portalnexus/`.
-3. Remove keyring entries for `com.portalnexus.launcher` (optional — these are harmless without the app).
+3. Remove keyring entries for the service `com.portalnexus.launcher` (Keychain Access on macOS, Credential Manager on Windows, Seahorse or `secret-tool` on Linux). Signing out of each account in the app first removes them for you. These entries hold login tokens, so delete them rather than leaving them behind.
 
 ## Disclaimers
 
