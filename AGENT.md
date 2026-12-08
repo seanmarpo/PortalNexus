@@ -280,7 +280,7 @@ keyring-core = "1.0"
 
 ## Known Issues
 
-1. **Session re-establishment after token refresh** — When tokens are refreshed on startup, `access_token`/`id_token`/`refresh_token` are updated but the old `session_id` is kept. The game-session API requires a *consent* `id_token` (from the two-step OAuth2 flow) which cannot be obtained from a token refresh alone. If the old `session_id` has expired, the user must re-login. A future improvement could attempt to re-obtain the `session_id` after refresh.
+1. **Game session expiry** — The game `session_id` (passed to RuneLite as `JX_SESSION_ID`) expires server-side (after roughly 1–2 days) independently of the OAuth tokens. Before every launch, `ensure_game_session_valid` checks it via `GET {AUTH_API}/accounts`; on 401/403 it renews it in place: first by doing a token refresh and posting the launcher client's fresh `id_token` to `POST {AUTH_API}/sessions` (accepted as of Dec 2026 — no browser needed; each `id_token` is single-use, a reused one gets `409 ID_TOKEN_ALREADY_USED`), falling back to re-running the consent step in a hidden `renew-session` window (shown if Jagex needs the user to sign in). Without this, RuneLite fails with "Login authentication error. Response code: 401". Note: the consent client is confidential (`invalid_client` on code exchange), so its `code` cannot be exchanged for a refresh token.
 
 2. **`on_navigation` fragment handling** — Some WebView implementations may strip URL fragments before passing them to `on_navigation`. If step 2 consent redirect fails to capture the `id_token`, this could be the cause. Fallback logic exists but may need additional testing.
 

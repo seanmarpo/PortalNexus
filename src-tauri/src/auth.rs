@@ -478,17 +478,55 @@ pub async fn get_user_display_name(sub: &str, access_token: &str) -> Result<User
     })
 }
 
+/// Why fetching the accounts for a game session failed.
+#[derive(Debug)]
+pub enum AccountsError {
+    /// The game-session API rejected the session ID (HTTP 401/403): the
+    /// session has expired server-side and RuneLite would fail to log in
+    /// with it.
+    SessionExpired(String),
+    /// Anything else (offline, timeout, 5xx, unexpected body).
+    Other(String),
+}
+
+impl std::fmt::Display for AccountsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AccountsError::SessionExpired(m) | AccountsError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Fetch the list of game accounts associated with a game session.
 pub async fn get_accounts(session_id: &str) -> Result<Vec<Account>, String> {
+    check_game_session(session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Fetch the game accounts for `session_id`, distinguishing an expired
+/// session from other failures.  This doubles as a validity check for the
+/// session ID that RuneLite receives as `JX_SESSION_ID`.
+pub async fn check_game_session(session_id: &str) -> Result<Vec<Account>, AccountsError> {
     info!("Fetching game accounts…");
     let resp = crate::http::CLIENT
         .get(format!("{}/accounts", jagex_env::AUTH_API))
         .header("Authorization", format!("Bearer {session_id}"))
         .send()
         .await
-        .map_err(|e| format!("Accounts request failed: {e}"))?;
+        .map_err(|e| AccountsError::Other(format!("Accounts request failed: {e}")))?;
 
-    let resp = check_response(resp, "Accounts request").await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        let body = resp.text().await.unwrap_or_default();
+        info!("Game session rejected ({status}): {body}");
+        return Err(AccountsError::SessionExpired(format!(
+            "Game session expired (HTTP {status})"
+        )));
+    }
+    let resp = check_response(resp, "Accounts request")
+        .await
+        .map_err(AccountsError::Other)?;
 
     /// Shape of each account entry returned by the API.
     #[derive(Deserialize)]
@@ -502,7 +540,7 @@ pub async fn get_accounts(session_id: &str) -> Result<Vec<Account>, String> {
     let entries: Vec<AccountEntry> = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse accounts response: {e}"))?;
+        .map_err(|e| AccountsError::Other(format!("Failed to parse accounts response: {e}")))?;
 
     Ok(entries
         .into_iter()

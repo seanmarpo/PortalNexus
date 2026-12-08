@@ -331,8 +331,8 @@ async fn start_login(app: tauri::AppHandle) -> Result<(), String> {
                 .map(|(_, v)| v.into_owned());
 
             let Some(consent_id_token) = consent_id_token else {
-                // The step-1 id_token is NOT accepted by the game-session
-                // API, so there is no viable fallback here.  Fail fast.
+                // Fail fast: a WebView that strips fragments would break
+                // every login, so surface it rather than papering over it.
                 error!("[auth step 2] No id_token in consent redirect (fragment may have been stripped by WebView)");
                 auth_fail(&app_handle, attempt, "Login failed: consent token not received. Please try again.");
                 return false;
@@ -531,7 +531,71 @@ async fn launch_runelite(
     // Guard resets launching=false when dropped, even on panic.
     let _guard = LaunchGuard(&state.launching);
 
-    let (session_id, display_name) = {
+    // Fail fast on an unknown account/character before touching the network.
+    let initial_session_id = lookup_launch_target(&state, &sub, &character_id)?.0;
+
+    // Pre-launch: ensure the session's tokens are still valid.
+    // If the user left the launcher open and tokens expired, this
+    // refreshes them before we hand a stale session to RuneLite.
+    ensure_session_valid(&app, &initial_session_id, &state).await?;
+
+    // Pre-launch: ensure the *game* session ID is still accepted.  This is
+    // separate from the OAuth tokens — a token refresh never renews it, and
+    // RuneLite fails with "Login authentication error ... 401" if it has
+    // expired.  Renews it in place when needed.
+    ensure_game_session_valid(&app, &sub, &state).await?;
+
+    // Re-read: the session ID (and the account list) may have been renewed.
+    let (session_id, display_name) = lookup_launch_target(&state, &sub, &character_id)?;
+
+    game_manager::launch_runelite(&app, &session_id, &character_id, &display_name).await
+}
+
+/// Look up the game session ID for `sub` and the display name of
+/// `character_id`, which must be linked to that account.
+fn lookup_launch_target(
+    state: &AuthState,
+    sub: &str,
+    character_id: &str,
+) -> Result<(String, String), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|e| format!("Mutex poisoned: {e}"))?;
+    let session = sessions
+        .iter()
+        .find(|s| s.tokens.sub == sub)
+        .ok_or_else(|| "Session not found \u{2014} please sign in again".to_string())?;
+    let character = session
+        .accounts
+        .iter()
+        .find(|a| a.account_id == character_id)
+        .ok_or_else(|| "That character is not linked to this account".to_string())?;
+    Ok((session.session_id.clone(), character.display_name.clone()))
+}
+
+/// Label of the window used to renew an expired game session.
+const RENEW_WINDOW: &str = "renew-session";
+
+/// How long the renewal window stays hidden waiting for Jagex to complete
+/// the consent step on its own (it does when the WebView still holds a
+/// Jagex login cookie) before it is shown so the user can sign in.
+const SILENT_RENEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long to wait for the user to sign in once the window is shown.
+const INTERACTIVE_RENEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Make sure the game session ID for `sub` is still accepted by Jagex, and
+/// obtain a new one if it has expired.
+///
+/// A network failure while checking is not treated as expiry: the launch
+/// goes ahead with the existing session ID.
+async fn ensure_game_session_valid(
+    app: &tauri::AppHandle,
+    sub: &str,
+    state: &AuthState,
+) -> Result<(), String> {
+    let (old_session_id, tokens, user_display_name, old_accounts) = {
         let sessions = state
             .sessions
             .lock()
@@ -540,20 +604,254 @@ async fn launch_runelite(
             .iter()
             .find(|s| s.tokens.sub == sub)
             .ok_or_else(|| "Session not found \u{2014} please sign in again".to_string())?;
-        let character = session
-            .accounts
-            .iter()
-            .find(|a| a.account_id == character_id)
-            .ok_or_else(|| "That character is not linked to this account".to_string())?;
-        (session.session_id.clone(), character.display_name.clone())
+        (
+            session.session_id.clone(),
+            session.tokens.clone(),
+            session.user.display_name.clone(),
+            session
+                .accounts
+                .iter()
+                .map(|a| a.account_id.clone())
+                .collect::<Vec<_>>(),
+        )
     };
 
-    // Pre-launch: ensure the session's tokens are still valid.
-    // If the user left the launcher open and tokens expired, this
-    // refreshes them before we hand a stale session to RuneLite.
-    ensure_session_valid(&app, &session_id, &state).await?;
+    match auth::check_game_session(&old_session_id).await {
+        Ok(_) => return Ok(()),
+        Err(auth::AccountsError::Other(e)) => {
+            warn!(
+                "Pre-launch: could not verify game session for '{user_display_name}': {e} \u{2014} launching with existing session"
+            );
+            return Ok(());
+        }
+        Err(auth::AccountsError::SessionExpired(e)) => {
+            info!("Pre-launch: game session for '{user_display_name}' has expired ({e}), renewing\u{2026}");
+        }
+    }
 
-    game_manager::launch_runelite(&app, &session_id, &character_id, &display_name).await
+    let _ = app.emit("launch-status", "Renewing game session\u{2026}");
+
+    // Each id_token can be exchanged for a game session only once (HTTP 409
+    // ID_TOKEN_ALREADY_USED), so get a fresh one with a token refresh.  The
+    // refreshed tokens are persisted immediately: the server may rotate the
+    // refresh token, and losing the new one would sign the user out.
+    let old_id_token = tokens.id_token.clone();
+    let tokens = match auth::refresh_tokens(&tokens).await {
+        Ok(new_tokens) => {
+            let to_store = new_tokens.clone();
+            state
+                .update_sessions(app, vec![sub.to_string()], |sessions| {
+                    if let Some(session) = sessions
+                        .iter_mut()
+                        .find(|s| s.tokens.sub == sub && s.session_id == old_session_id)
+                    {
+                        session.tokens = to_store;
+                    }
+                })
+                .await?;
+            new_tokens
+        }
+        Err(e) => {
+            warn!(
+                "Token refresh before game session renewal for '{user_display_name}' failed: {e}"
+            );
+            tokens
+        }
+    };
+
+    // 1. Exchange the fresh launcher id_token for a new game session.  This
+    //    needs no browser and no Jagex login cookie.
+    // 2. Fall back to re-running the consent step in a WebView (silent if
+    //    the Jagex login cookie is still alive, otherwise the user signs in).
+    let direct = if tokens.id_token == old_id_token {
+        Err("no fresh id_token available".to_string())
+    } else {
+        renew_with_launcher_token(&tokens).await
+    };
+    let (new_session_id, new_accounts) = match direct {
+        Ok(renewed) => {
+            info!("Game session for '{user_display_name}' renewed from the launcher id_token");
+            renewed
+        }
+        Err(e) => {
+            warn!(
+                "Renewing game session for '{user_display_name}' from the launcher id_token failed: {e} \u{2014} falling back to the consent step"
+            );
+            renew_with_consent(app, &tokens, &user_display_name).await?
+        }
+    };
+
+    // The renewal window may have been completed by signing in to a
+    // different Jagex account.  Make sure the new session belongs to the
+    // same user by checking that it still owns the same characters.
+    let same_user = (old_accounts.is_empty() && new_accounts.is_empty())
+        || new_accounts
+            .iter()
+            .any(|a| old_accounts.contains(&a.account_id));
+    if !same_user {
+        error!("Renewed game session for '{user_display_name}' belongs to a different account \u{2014} discarding");
+        return Err(format!(
+            "The account signed in to does not match '{user_display_name}' \u{2014} please sign in again"
+        ));
+    }
+
+    info!(
+        "Game session renewed for '{user_display_name}' ({} character(s))",
+        new_accounts.len()
+    );
+
+    // Match on the old session ID too, so a concurrent full re-login (which
+    // already has its own fresh session) is not overwritten.
+    state
+        .update_sessions(app, Vec::new(), |sessions| {
+            if let Some(session) = sessions
+                .iter_mut()
+                .find(|s| s.tokens.sub == sub && s.session_id == old_session_id)
+            {
+                session.session_id = new_session_id;
+                session.accounts = new_accounts;
+            }
+        })
+        .await?;
+    let _ = app.emit("sessions-changed", ());
+    Ok(())
+}
+
+/// Obtain a new game session by posting the launcher's own `id_token` to
+/// the game-session API, and fetch its accounts to confirm it is usable.
+/// The `id_token` must not have been exchanged before (each one is
+/// single-use), so pass freshly refreshed tokens.
+async fn renew_with_launcher_token(
+    tokens: &auth::AuthTokens,
+) -> Result<(String, Vec<auth::Account>), String> {
+    let session_id = auth::get_session_id(&tokens.id_token).await?;
+    let accounts = auth::check_game_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((session_id, accounts))
+}
+
+/// Obtain a new game session through the consent step (see
+/// [`obtain_consent_id_token`]).
+async fn renew_with_consent(
+    app: &tauri::AppHandle,
+    tokens: &auth::AuthTokens,
+    user_display_name: &str,
+) -> Result<(String, Vec<auth::Account>), String> {
+    let expired_msg = |e: String| {
+        format!(
+            "Game session expired for '{user_display_name}' \u{2014} please sign in again ({e})"
+        )
+    };
+    let consent_id_token = obtain_consent_id_token(app, &tokens.id_token, user_display_name)
+        .await
+        .map_err(|e| {
+            error!("Game session renewal for '{user_display_name}' failed: {e}");
+            expired_msg(e)
+        })?;
+    let session_id = auth::get_session_id(&consent_id_token)
+        .await
+        .map_err(expired_msg)?;
+    let accounts = auth::check_game_session(&session_id)
+        .await
+        .map_err(|e| expired_msg(e.to_string()))?;
+    Ok((session_id, accounts))
+}
+
+/// Re-run step 2 of the login flow (the consent request) to obtain a fresh
+/// consent `id_token`, which the game-session API exchanges for a new
+/// session ID.
+///
+/// The consent page is loaded in a hidden window first: if the WebView still
+/// holds a Jagex login cookie, Jagex redirects straight back with the token
+/// and the user sees nothing.  Otherwise the window is shown so the user can
+/// sign in.  Closing the window cancels the renewal.
+async fn obtain_consent_id_token(
+    app: &tauri::AppHandle,
+    id_token_hint: &str,
+    user_display_name: &str,
+) -> Result<String, String> {
+    if let Some(existing) = app.get_webview_window(RENEW_WINDOW) {
+        let _ = existing.close();
+    }
+
+    let nonce = uuid_v4();
+    let consent_url = auth::build_consent_url(id_token_hint, &nonce)
+        .parse::<tauri::Url>()
+        .map_err(|e| format!("Invalid consent URL: {e}"))?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+    let nav_tx = tx.clone();
+
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        RENEW_WINDOW,
+        tauri::WebviewUrl::External(consent_url),
+    )
+    .title(format!(
+        "Sign in to Jagex \u{2014} renew session for {user_display_name}"
+    ))
+    .inner_size(500.0, 700.0)
+    .center()
+    .visible(false)
+    .on_navigation(move |nav_url| {
+        if nav_url.scheme() == "http" && nav_url.host_str() == Some("localhost") {
+            info!("[session renewal] Intercepted consent redirect");
+            let fragment = nav_url.fragment().unwrap_or("");
+            let param = |name: &str| {
+                url::form_urlencoded::parse(fragment.as_bytes())
+                    .find(|(k, _)| k == name)
+                    .or_else(|| nav_url.query_pairs().find(|(k, _)| k == name))
+                    .map(|(_, v)| v.into_owned())
+            };
+            let result = match param("id_token") {
+                Some(token) => Ok(token),
+                None => {
+                    let err = param("error_description")
+                        .or_else(|| param("error"))
+                        .unwrap_or_else(|| "consent token not received".to_string());
+                    Err(err)
+                }
+            };
+            let _ = nav_tx.send(result);
+            return false;
+        }
+        // The step-1 redirect should never occur here; block it regardless.
+        if nav_url.as_str().starts_with(jagex_env::REDIRECT) {
+            return false;
+        }
+        matches!(nav_url.scheme(), "https" | "about" | "data" | "blob")
+    })
+    .build()
+    .map_err(|e| format!("Failed to create session renewal window: {e}"))?;
+
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = tx.send(Err("sign-in window was closed".to_string()));
+        }
+    });
+
+    let result = match tokio::time::timeout(SILENT_RENEW_TIMEOUT, rx.recv()).await {
+        Ok(r) => r,
+        Err(_) => {
+            info!("[session renewal] Jagex needs the user to sign in \u{2014} showing window");
+            let _ = app.emit(
+                "launch-status",
+                "Game session expired \u{2014} please sign in to continue\u{2026}",
+            );
+            let _ = window.show();
+            let _ = window.set_focus();
+            tokio::time::timeout(INTERACTIVE_RENEW_TIMEOUT, rx.recv())
+                .await
+                .unwrap_or_else(|_| Some(Err("timed out waiting for sign-in".to_string())))
+        }
+    };
+    let _ = window.close();
+
+    let consent_id_token =
+        result.unwrap_or_else(|| Err("sign-in window was closed".to_string()))?;
+    auth::validate_id_token_nonce(&consent_id_token, &nonce)?;
+    Ok(consent_id_token)
 }
 
 /// Ensure a session's tokens are still valid before launching.
@@ -564,8 +862,7 @@ async fn launch_runelite(
 /// is removed and the user is told to sign in again.
 ///
 /// Note: a token refresh cannot produce a *new* `session_id` — that
-/// requires the two-step consent flow.  If the old `session_id` has
-/// also expired server-side, the user must re-login (Known Issue #1).
+/// is handled separately by `ensure_game_session_valid`.
 async fn ensure_session_valid(
     app: &tauri::AppHandle,
     session_id: &str,
