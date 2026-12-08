@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "portal-nexus"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "apple-native-keyring-store",
  "base64 0.23.1",
