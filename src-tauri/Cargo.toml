@@ -27,6 +27,7 @@ dirs = "7"
 log = "0.4"
 fern = "0.7"
 keyring-core = "1.0"
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

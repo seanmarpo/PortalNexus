@@ -27,6 +27,8 @@ An open-source alternative launcher for Old School RuneScape (OSRS) via [RuneLit
 - PSA banner for maintenance/downtime messages (visibility-aware polling)
 - Dark-themed UI with GPU-accelerated, arrow-key navigable news carousel
 - Configurable "close after launch" behavior
+- Maintenance tools in Settings: reinstall RuneLite or Java, and launch RuneLite in safe mode
+- Single instance: opening PortalNexus again focuses the window that's already running
 
 ## Security
 
@@ -76,7 +78,7 @@ PortalNexus takes security seriously. Below is an overview of the measures in pl
 PortalNexus is built with user privacy as a core principle:
 
 - **No telemetry.** PortalNexus does not collect, transmit, or store any analytics, usage data, or telemetry of any kind.
-- **RuneLite telemetry disabled.** When launching RuneLite, PortalNexus passes the `--disable-telemetry` flag to opt out of RuneLite's built-in telemetry.
+- **RuneLite telemetry disabled.** Every RuneLite launch, including safe mode, passes the `--disable-telemetry` flag to opt out of RuneLite's built-in telemetry.
 - **No third-party tracking.** There are no analytics SDKs, tracking pixels, or external data collection services.
 - **Local-only data.** All session data, credentials, and configuration are stored locally on your machine — nothing is sent to any server other than Jagex's own authentication and game servers.
 - **Open source.** Every line of code is auditable. You can verify exactly what the launcher does.

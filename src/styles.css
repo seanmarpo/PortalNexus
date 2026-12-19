@@ -143,6 +143,52 @@ body {
     display: none;
 }
 
+/* --- Settings → Maintenance --- */
+.maintenance {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.maintenance-title {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+}
+
+.maintenance-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.maintenance-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.maintenance-label {
+    font-size: 0.85rem;
+    color: var(--text-primary);
+}
+
+.maintenance-detail {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+}
+
+.maintenance-action {
+    flex-shrink: 0;
+}
+
 .settings-option input[type="checkbox"] {
     accent-color: var(--accent);
     width: 16px;
@@ -374,6 +420,10 @@ body {
 
 /* --- Status bar --- */
 .status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
     padding: 8px 24px;
     border-top: 1px solid rgba(255, 255, 255, 0.06);
     background: var(--bg-secondary);
@@ -383,6 +433,13 @@ body {
     font-size: 0.8rem;
     color: var(--text-muted);
     cursor: text;
+}
+
+.app-version {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    opacity: 0.7;
+    flex-shrink: 0;
 }
 
 /* --- PSA banner --- */

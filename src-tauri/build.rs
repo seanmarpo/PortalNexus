@@ -10,6 +10,8 @@ const COMMANDS: &[&str] = &[
     "launch_runelite",
     "check_jre_update",
     "update_jre",
+    "get_app_info",
+    "reinstall_runelite",
     "fetch_news",
     "fetch_psa",
     "get_config",

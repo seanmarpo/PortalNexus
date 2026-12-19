@@ -518,8 +518,10 @@ async fn launch_runelite(
     app: tauri::AppHandle,
     sub: String,
     character_id: String,
+    safe_mode: Option<bool>,
     state: tauri::State<'_, AuthState>,
 ) -> Result<String, String> {
+    let safe_mode = safe_mode.unwrap_or(false);
     // Atomically set launching=true; if it was already true, reject.
     if state
         .launching
@@ -548,7 +550,7 @@ async fn launch_runelite(
     // Re-read: the session ID (and the account list) may have been renewed.
     let (session_id, display_name) = lookup_launch_target(&state, &sub, &character_id)?;
 
-    game_manager::launch_runelite(&app, &session_id, &character_id, &display_name).await
+    game_manager::launch_runelite(&app, &session_id, &character_id, &display_name, safe_mode).await
 }
 
 /// Look up the game session ID for `sub` and the display name of
@@ -1020,6 +1022,42 @@ async fn update_jre(
     game_manager::update_jre(&app).await
 }
 
+/// App version and install state for the Settings panel.
+#[derive(Debug, Serialize)]
+struct AppInfo {
+    version: String,
+    #[serde(flatten)]
+    maintenance: game_manager::MaintenanceInfo,
+}
+
+/// Report the app version and what RuneLite/Java installs are in use.
+#[tauri::command]
+async fn get_app_info(app: tauri::AppHandle) -> Result<AppInfo, String> {
+    Ok(AppInfo {
+        version: app.package_info().version.to_string(),
+        maintenance: game_manager::maintenance_info()?,
+    })
+}
+
+/// Redownload RuneLite and clear its downloaded client files.
+///
+/// Shares the launch guard so it can't run during a launch or Java update.
+#[tauri::command]
+async fn reinstall_runelite(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AuthState>,
+) -> Result<(), String> {
+    if state
+        .launching
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Can't reinstall RuneLite while a launch or update is in progress".to_string());
+    }
+    let _guard = LaunchGuard(&state.launching);
+    game_manager::reinstall_runelite(&app).await
+}
+
 /// Load the app configuration from disk.
 #[tauri::command]
 async fn get_config() -> Result<AppConfig, String> {
@@ -1432,24 +1470,50 @@ async fn refresh_expiring_sessions(app: tauri::AppHandle) {
 pub fn run() {
     logging::setup();
 
-    // Initialize the OS keyring for secure token storage.
-    keyring_store::init();
-
-    // Load any previously saved sessions into memory.
-    let initial_sessions = credentials::load_sessions().unwrap_or_else(|e| {
-        error!("Could not load saved sessions: {e}");
-        Vec::new()
-    });
-
     tauri::Builder::default()
-        .manage(AuthState {
-            login_attempt: AtomicU64::new(0),
-            sessions: Mutex::new(initial_sessions),
-            launching: AtomicBool::new(false),
-            startup_notices: Mutex::new(Vec::new()),
-            save_lock: tokio::sync::Mutex::new(()),
-        })
+        // Must be the first plugin.  If PortalNexus is already running, the
+        // new process hands off to it (which focuses its window) and exits
+        // here, before `setup` touches the keyring, sessions or config.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            info!("Another PortalNexus instance was started \u{2014} focusing this one");
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .setup(|app| {
+            // Initialize the OS keyring for secure token storage.
+            keyring_store::init();
+
+            // Load any previously saved sessions into memory.  This may
+            // migrate legacy sessions (writing to disk and the keyring), so
+            // it only runs once the single-instance check has passed.
+            let initial_sessions = credentials::load_sessions().unwrap_or_else(|e| {
+                error!("Could not load saved sessions: {e}");
+                Vec::new()
+            });
+            app.manage(AuthState {
+                login_attempt: AtomicU64::new(0),
+                sessions: Mutex::new(initial_sessions),
+                launching: AtomicBool::new(false),
+                startup_notices: Mutex::new(Vec::new()),
+                save_lock: tokio::sync::Mutex::new(()),
+            });
+
+            // The main window has `"create": false` in tauri.conf.json and is
+            // created here, so the frontend can never call a command before
+            // `AuthState` is managed.
+            let window_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("Main window configuration missing from tauri.conf.json")?
+                .clone();
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?.build()?;
+
             // Kick off background token refresh — UI loads immediately
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1465,6 +1529,8 @@ pub fn run() {
             launch_runelite,
             check_jre_update,
             update_jre,
+            get_app_info,
+            reinstall_runelite,
             fetch_news,
             fetch_psa,
             get_config,

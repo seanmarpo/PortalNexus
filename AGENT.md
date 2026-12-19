@@ -222,6 +222,12 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 }
 ```
 
+## Single instance
+
+`tauri-plugin-single-instance` is registered as the first plugin: a second launch focuses the existing window and exits. Keyring init, session loading (which may migrate legacy data) and creation of the `main` window (`"create": false` in `tauri.conf.json`) all happen in `setup`, after that check, so a second process never touches credentials and the frontend can't call a command before `AuthState` is managed.
+
+`launch_runelite`, `update_jre` and `reinstall_runelite` share the `launching` guard, so only one runs at a time.
+
 ## IPC Interface
 
 ### Commands (frontend → backend)
@@ -232,11 +238,13 @@ When using Strategy 1a/1b (standalone RuneLite.app or RuneLite.exe), RuneLite st
 | `get_sessions` | Returns all persisted sessions (tokens stripped) |
 | `take_startup_notices` | Returns and clears messages from the background startup refresh (emitted before the frontend was listening) |
 | `logout(sub)` | Removes a session by user ID, cleans up keyring |
-| `launch_runelite(sub, characterId)` | Looks up the user's session, checks the character belongs to it, refreshes tokens if needed, downloads if needed, launches RuneLite |
+| `launch_runelite(sub, characterId, safeMode?)` | Looks up the user's session, checks the character belongs to it, refreshes tokens if needed, downloads if needed, launches RuneLite. `safeMode` adds `--safe-mode`; `--disable-telemetry` is always passed (`runelite_args`) |
 | `fetch_news` | Fetches OSRS news RSS feed, returns raw XML string |
 | `fetch_psa` | Fetches OSRS PSA JSON, returns raw JSON string |
 | `check_jre_update` | Checks Adoptium for a newer version of the auto-downloaded JRE (returns `null` if none was downloaded); shown in Settings |
-| `update_jre` | Downloads and installs the latest JRE from Adoptium (Settings → Update Java) |
+| `update_jre` | Downloads and installs the latest JRE from Adoptium (Settings → Update Java / Reinstall Java); the old JRE is kept until the new one is verified |
+| `get_app_info` | Returns the app version plus install state for Settings → Maintenance: installed RuneLite path (if one takes priority over the jar), whether the jar and JRE are downloaded, JRE version |
+| `reinstall_runelite` | Force-redownloads `runelite.jar`, then clears `~/.portalnexus/.runelite/repository2` (client files; settings, profiles and plugins are kept). Refused when an installed RuneLite.app/RuneLite.exe is in use |
 | `get_config` | Returns app configuration |
 | `save_config(config)` | Saves app configuration |
 | `open_url(url)` | Opens an HTTPS URL on an allow-listed host (`runescape.com`, `jagex.com` and subdomains) in the default browser (direct process spawn, no plugin) |

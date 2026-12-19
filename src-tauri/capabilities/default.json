@@ -16,6 +16,8 @@
     "allow-launch-runelite",
     "allow-check-jre-update",
     "allow-update-jre",
+    "allow-get-app-info",
+    "allow-reinstall-runelite",
     "allow-fetch-news",
     "allow-fetch-psa",
     "allow-get-config",

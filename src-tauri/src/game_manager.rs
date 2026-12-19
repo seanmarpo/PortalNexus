@@ -145,7 +145,7 @@ fn find_compatible_java() -> Result<String, String> {
                     })?;
                 }
                 Err(e) => {
-                    return Err(format!("Could not verify cached JRE integrity: {e}. Please manually delete ~/.portalnexus/jre/ and relaunch."));
+                    return Err(format!("Could not verify cached JRE integrity: {e}. Use Settings \u{2192} Reinstall Java, or delete ~/.portalnexus/jre/ and relaunch."));
                 }
             }
         }
@@ -768,17 +768,118 @@ fn runelite_jar_path() -> Result<PathBuf, String> {
     Ok(crate::paths::data_dir()?.join("runelite.jar"))
 }
 
+/// Path of an installed RuneLite that launches take in preference to the
+/// downloaded jar (`/Applications/RuneLite.app` on macOS, RuneLite.exe under
+/// `%LOCALAPPDATA%` on Windows), if one exists.  Always `None` on Linux.
+fn installed_runelite_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let bin = PathBuf::from(RUNELITE_APP_PATH).join("Contents/MacOS/RuneLite");
+        if bin.exists() {
+            return Some(bin);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(exe) = runelite_exe_path() {
+            if exe.exists() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+/// Arguments passed to RuneLite on every launch strategy.
+///
+/// `--disable-telemetry` is always included, safe mode or not.  Safe mode
+/// (`--safe-mode`) starts RuneLite with Plugin Hub plugins and the GPU plugin
+/// disabled, for troubleshooting a client that crashes or won't start.
+fn runelite_args(safe_mode: bool) -> Vec<&'static str> {
+    let mut args = vec!["--disable-telemetry"];
+    if safe_mode {
+        args.push("--safe-mode");
+    }
+    args
+}
+
+/// Install state shown in the Settings → Maintenance section.
+#[derive(Debug, serde::Serialize)]
+pub struct MaintenanceInfo {
+    /// An installed RuneLite that launches use instead of the downloaded jar.
+    /// When set, the jar and the downloaded JRE are not used.
+    pub installed_runelite: Option<String>,
+    /// Whether PortalNexus has downloaded the RuneLite jar.
+    pub runelite_downloaded: bool,
+    /// Whether PortalNexus has downloaded its own JRE.
+    pub jre_downloaded: bool,
+    /// Version of the downloaded JRE, if known.
+    pub jre_version: Option<String>,
+}
+
+/// Report what RuneLite and Java PortalNexus would use.
+pub fn maintenance_info() -> Result<MaintenanceInfo, String> {
+    let data_dir = crate::paths::data_dir()?;
+    let jre_dir = data_dir.join("jre");
+    let jre_version = fs::read_to_string(jre_dir.join("version.txt"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    Ok(MaintenanceInfo {
+        installed_runelite: installed_runelite_path().map(|p| p.to_string_lossy().into_owned()),
+        runelite_downloaded: runelite_jar_path()?.exists(),
+        jre_downloaded: jre_dir.exists(),
+        jre_version,
+    })
+}
+
+/// Redownload the RuneLite jar and clear the client files RuneLite has
+/// downloaded into PortalNexus's data directory (`.runelite/repository2`), so
+/// the next launch fetches a fresh client.  RuneLite settings, profiles and
+/// Plugin Hub plugins are kept.
+///
+/// Only applies to the downloaded jar: an installed RuneLite.app/RuneLite.exe
+/// keeps its files elsewhere and is managed by its own installer.  The caller
+/// must hold the launch guard.
+pub async fn reinstall_runelite(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(path) = installed_runelite_path() {
+        return Err(format!(
+            "PortalNexus uses the installed RuneLite at {} \u{2014} reinstall it from runelite.net instead",
+            path.display()
+        ));
+    }
+
+    // Download first: the new jar replaces the old one atomically, so a failed
+    // download leaves the current install untouched.
+    ensure_runelite_jar(app, true).await?;
+
+    let repository = crate::paths::data_dir()?
+        .join(".runelite")
+        .join("repository2");
+    if repository.exists() {
+        let _ = app.emit("launch-status", "Clearing RuneLite client files\u{2026}");
+        fs::remove_dir_all(&repository).map_err(|e| {
+            format!(
+                "RuneLite was redownloaded, but its client files could not be cleared ({e}). Close RuneLite and try again."
+            )
+        })?;
+        info!("Cleared RuneLite client files at {}", repository.display());
+    }
+    Ok(())
+}
+
 /// Ensure the RuneLite jar is on disk and return its path.
 ///
 /// RuneLite auto-updates itself at startup, so we only need to download the
 /// jar once from GitHub.  On subsequent launches, if the jar exists and
 /// passes its local integrity check we use it directly — no network call.
-async fn ensure_runelite_jar(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+/// With `force = true` the latest jar is always downloaded.
+async fn ensure_runelite_jar(app: &tauri::AppHandle, force: bool) -> Result<PathBuf, String> {
     let jar = runelite_jar_path()?;
     let hash_path = jar.with_extension("jar.sha256");
 
     // ── Fast path: jar already on disk with a valid hash ────────────
-    if jar.exists() {
+    if !force && jar.exists() {
         match verify_file_hash(&jar, &hash_path) {
             Ok(true) => {
                 info!("RuneLite jar found and integrity verified — skipping GitHub check");
@@ -911,15 +1012,24 @@ pub async fn launch_runelite(
     session_id: &str,
     character_id: &str,
     display_name: &str,
+    safe_mode: bool,
 ) -> Result<String, String> {
+    if safe_mode {
+        info!("Launching RuneLite in safe mode");
+    }
+
     // Strategy 1a: Standalone RuneLite.app (macOS only, matches official Jagex Launcher)
     #[cfg(target_os = "macos")]
     {
-        let runelite_bin = PathBuf::from(RUNELITE_APP_PATH).join("Contents/MacOS/RuneLite");
-
-        if runelite_bin.exists() {
+        if let Some(runelite_bin) = installed_runelite_path() {
             info!("Found standalone RuneLite.app — launching directly (Jagex Launcher mode)");
-            return launch_runelite_app(&runelite_bin, session_id, character_id, display_name);
+            return launch_runelite_app(
+                &runelite_bin,
+                session_id,
+                character_id,
+                display_name,
+                safe_mode,
+            );
         }
 
         info!("RuneLite.app not found at {RUNELITE_APP_PATH} — falling back to java -jar");
@@ -928,23 +1038,24 @@ pub async fn launch_runelite(
     // Strategy 1b: Installed RuneLite.exe (Windows only)
     #[cfg(target_os = "windows")]
     {
-        if let Some(exe_path) = runelite_exe_path() {
-            if exe_path.exists() {
-                info!("Found installed RuneLite.exe — launching directly");
-                return launch_runelite_exe(&exe_path, session_id, character_id, display_name);
-            }
-            info!(
-                "RuneLite.exe not found at {} — falling back to java -jar",
-                exe_path.display()
+        if let Some(exe_path) = installed_runelite_path() {
+            info!("Found installed RuneLite.exe — launching directly");
+            return launch_runelite_exe(
+                &exe_path,
+                session_id,
+                character_id,
+                display_name,
+                safe_mode,
             );
         }
+        info!("Installed RuneLite.exe not found — falling back to java -jar");
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     info!("Using java -jar strategy (no RuneLite.app on this platform)");
 
     // Strategy 2: java -jar fallback
-    launch_runelite_jar(app, session_id, character_id, display_name).await
+    launch_runelite_jar(app, session_id, character_id, display_name, safe_mode).await
 }
 
 /// **Strategy 1**: Launch the standalone RuneLite.app binary (macOS only).
@@ -965,13 +1076,14 @@ fn launch_runelite_app(
     session_id: &str,
     character_id: &str,
     display_name: &str,
+    safe_mode: bool,
 ) -> Result<String, String> {
     info!("Launching RuneLite.app binary: {}", runelite_bin.display());
 
     let mut cmd = Command::new(runelite_bin);
     cmd
-        // Disable Runelite telemetry
-        .arg("--disable-telemetry")
+        // Always disables RuneLite telemetry; adds --safe-mode if requested
+        .args(runelite_args(safe_mode))
         // Set JX environment variables for Jagex session auth
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
@@ -1017,11 +1129,12 @@ fn launch_runelite_exe(
     session_id: &str,
     character_id: &str,
     display_name: &str,
+    safe_mode: bool,
 ) -> Result<String, String> {
     info!("Launching RuneLite.exe: {}", runelite_exe.display());
 
     let mut cmd = Command::new(runelite_exe);
-    cmd.arg("--disable-telemetry")
+    cmd.args(runelite_args(safe_mode))
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
         .env("JX_DISPLAY_NAME", display_name)
@@ -1067,8 +1180,9 @@ async fn launch_runelite_jar(
     session_id: &str,
     character_id: &str,
     display_name: &str,
+    safe_mode: bool,
 ) -> Result<String, String> {
-    let jar = ensure_runelite_jar(app).await?;
+    let jar = ensure_runelite_jar(app, false).await?;
 
     // Try to find system Java; if not found, auto-download JRE 21
     let _ = app.emit("launch-status", "Finding Java\u{2026}");
@@ -1101,8 +1215,8 @@ async fn launch_runelite_jar(
         // the APPIMAGE env var is set (inherited from our AppImage packaging).
         // REFLECT side-steps this entirely — no child process is spawned.
         .arg("--launch-mode=REFLECT")
-        // Disable RuneLite telemetry
-        .arg("--disable-telemetry")
+        // Always disables RuneLite telemetry; adds --safe-mode if requested
+        .args(runelite_args(safe_mode))
         // Set JX environment variables for Jagex session auth
         .env("JX_SESSION_ID", session_id)
         .env("JX_CHARACTER_ID", character_id)
@@ -1213,5 +1327,11 @@ mod tests {
         assert!(!is_newer_version("21.0.5", "21.0.5+11.0.LTS"));
         assert!(!is_newer_version("21.0.6", "21.0.5"));
         assert!(is_newer_version("21.0", "21.0.1"));
+    }
+
+    #[test]
+    fn runelite_args_always_disable_telemetry() {
+        assert_eq!(runelite_args(false), ["--disable-telemetry"]);
+        assert_eq!(runelite_args(true), ["--disable-telemetry", "--safe-mode"]);
     }
 }

@@ -48,6 +48,51 @@
                         Update Java
                     </button>
                 </div>
+
+                <div class="maintenance">
+                    <h3 class="maintenance-title">Maintenance</h3>
+                    <div class="maintenance-row">
+                        <div class="maintenance-info">
+                            <span class="maintenance-label">RuneLite</span>
+                            <span id="maint-runelite-detail" class="maintenance-detail"></span>
+                        </div>
+                        <button
+                            id="maint-runelite-btn"
+                            class="storage-banner-btn maintenance-action hidden"
+                        >
+                            Reinstall RuneLite
+                        </button>
+                    </div>
+                    <div class="maintenance-row">
+                        <div class="maintenance-info">
+                            <span class="maintenance-label">Java</span>
+                            <span id="maint-java-detail" class="maintenance-detail"></span>
+                        </div>
+                        <button
+                            id="maint-java-btn"
+                            class="storage-banner-btn maintenance-action hidden"
+                        >
+                            Reinstall Java
+                        </button>
+                    </div>
+                    <div class="maintenance-row">
+                        <div class="maintenance-info">
+                            <span class="maintenance-label">Safe mode</span>
+                            <span class="maintenance-detail">
+                                Starts RuneLite with Plugin Hub plugins and the GPU
+                                plugin turned off, for when the client crashes or
+                                won't start.
+                            </span>
+                        </div>
+                        <button
+                            id="safe-mode-btn"
+                            class="storage-banner-btn maintenance-action"
+                            disabled
+                        >
+                            Launch in safe mode
+                        </button>
+                    </div>
+                </div>
             </div>
 
             <!-- PSA banner (hidden by default) -->
@@ -154,6 +199,7 @@
             <!-- Status bar -->
             <footer class="status-bar">
                 <span id="status-text">Ready</span>
+                <span id="app-version" class="app-version"></span>
             </footer>
         </div>
     </body>

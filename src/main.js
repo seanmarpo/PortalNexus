@@ -12,6 +12,7 @@ let sessions = [];
 let selectedUserId = null; // the `sub` / user id of the selected session
 let selectedCharacterId = null; // chosen character within the selected session
 let loginInProgress = false; // an auth window is open and hasn't reported back
+let busy = false; // a launch or maintenance task is running
 
 let config = {
   selected_user_id: null,
@@ -143,7 +144,16 @@ async function init() {
   });
   $closeAfterLaunch.addEventListener("change", onCloseAfterLaunchChange);
 
-  $playBtn.addEventListener("click", handleLaunch);
+  $playBtn.addEventListener("click", () => handleLaunch());
+  document
+    .getElementById("safe-mode-btn")
+    .addEventListener("click", () => handleLaunch({ safeMode: true }));
+  document
+    .getElementById("maint-runelite-btn")
+    .addEventListener("click", handleReinstallRunelite);
+  document
+    .getElementById("maint-java-btn")
+    .addEventListener("click", handleReinstallJava);
 
   // --- News carousel arrow buttons ---
   $newsArrowLeft.addEventListener("click", () => scrollNews(-1));
@@ -175,6 +185,7 @@ async function init() {
   fetchNews();
   fetchPsa();
   checkJreUpdate();
+  refreshAppInfo();
 }
 
 // ============================================================
@@ -282,8 +293,13 @@ async function handleLogout(sub) {
   }
 }
 
-/** Launch the game with the selected account, character, and client */
-async function handleLaunch() {
+/**
+ * Launch the game with the selected account and character.
+ * `safeMode` starts RuneLite with Plugin Hub plugins and the GPU plugin off
+ * (telemetry stays disabled either way — the backend always passes it).
+ */
+async function handleLaunch({ safeMode = false } = {}) {
+  if (busy) return;
   const session = sessions.find((s) => s.sub === selectedUserId);
   if (!session) {
     setStatus("No account selected");
@@ -301,15 +317,16 @@ async function handleLaunch() {
   ).account_id;
 
   try {
-    setStatus("Launching RuneLite…");
-    $playBtn.disabled = true;
+    setStatus(safeMode ? "Launching RuneLite in safe mode…" : "Launching RuneLite…");
+    setBusy(true);
 
     await invoke("launch_runelite", {
       sub: session.sub,
       characterId: charId,
+      safeMode,
     });
 
-    setStatus("Game launched!");
+    setStatus(safeMode ? "Game launched in safe mode!" : "Game launched!");
 
     if (config.close_after_launch) {
       // Brief delay so the user sees "Game launched!" before the window closes
@@ -322,8 +339,9 @@ async function handleLaunch() {
     console.error("Launch error:", err);
     setStatus("Launch failed: " + err);
   } finally {
-    $playBtn.disabled = false;
-    updatePlayButton();
+    setBusy(false);
+    // A first launch may have downloaded RuneLite or Java.
+    refreshAppInfo();
   }
 }
 
@@ -464,8 +482,21 @@ function renderAccounts() {
 
 /** Enable/disable the Play button based on whether we can launch */
 function updatePlayButton() {
-  const canPlay = selectedUserId && sessions.length > 0;
+  const canPlay = !busy && selectedUserId && sessions.length > 0;
   $playBtn.disabled = !canPlay;
+  document.getElementById("safe-mode-btn").disabled = !canPlay;
+}
+
+/**
+ * Mark a launch or maintenance task as running.  The backend also refuses
+ * overlapping tasks; this just keeps the buttons in step.
+ */
+function setBusy(value) {
+  busy = value;
+  for (const id of ["maint-runelite-btn", "maint-java-btn", "jre-update-btn"]) {
+    document.getElementById(id).disabled = value;
+  }
+  updatePlayButton();
 }
 
 /** Update status bar text */
@@ -496,22 +527,111 @@ async function checkJreUpdate() {
   }
 }
 
-/** Download and install the latest bundled JRE. */
-async function handleJreUpdate() {
-  const btn = document.getElementById("jre-update-btn");
-  btn.disabled = true;
-  $playBtn.disabled = true;
-  setStatus("Updating Java runtime…");
+/**
+ * Run a maintenance task with the launch and maintenance buttons disabled,
+ * reporting failures in the status bar.  Refreshes the Maintenance section
+ * afterwards.
+ */
+async function runMaintenance(startMessage, failurePrefix, task) {
+  if (busy) return;
+  setBusy(true);
+  setStatus(startMessage);
   try {
-    const version = await invoke("update_jre");
-    document.getElementById("jre-update").classList.add("hidden");
-    setStatus(`Java runtime updated to ${version}`);
+    await task();
   } catch (err) {
-    console.error("Java update failed:", err);
-    setStatus("Java update failed: " + err);
+    console.error(failurePrefix, err);
+    setStatus(failurePrefix + err);
   } finally {
-    btn.disabled = false;
-    updatePlayButton();
+    setBusy(false);
+    refreshAppInfo();
+  }
+}
+
+/** Download and install the latest bundled JRE (Update or Reinstall Java). */
+async function installLatestJre(successVerb) {
+  const version = await invoke("update_jre");
+  document.getElementById("jre-update").classList.add("hidden");
+  setStatus(`Java runtime ${successVerb} (${version})`);
+}
+
+function handleJreUpdate() {
+  return runMaintenance("Updating Java runtime…", "Java update failed: ", () =>
+    installLatestJre("updated"),
+  );
+}
+
+function handleReinstallJava() {
+  return runMaintenance(
+    "Reinstalling Java runtime…",
+    "Java reinstall failed: ",
+    () => installLatestJre("reinstalled"),
+  );
+}
+
+function handleReinstallRunelite() {
+  return runMaintenance(
+    "Reinstalling RuneLite…",
+    "RuneLite reinstall failed: ",
+    async () => {
+      await invoke("reinstall_runelite");
+      setStatus("RuneLite reinstalled");
+    },
+  );
+}
+
+// ============================================================
+// App info & maintenance
+// ============================================================
+
+/** Load the app version and install state, and render them. */
+async function refreshAppInfo() {
+  let info;
+  try {
+    info = await invoke("get_app_info");
+  } catch (err) {
+    console.warn("Could not load app info:", err);
+    return;
+  }
+  document.getElementById("app-version").textContent = `v${info.version}`;
+  renderMaintenance(info);
+}
+
+/** Describe the RuneLite and Java installs and show the relevant actions. */
+function renderMaintenance(info) {
+  const rlDetail = document.getElementById("maint-runelite-detail");
+  const rlBtn = document.getElementById("maint-runelite-btn");
+  if (info.installed_runelite) {
+    rlDetail.textContent =
+      `Using your installed RuneLite (${info.installed_runelite}). ` +
+      "It updates itself; reinstall it from runelite.net if needed.";
+    rlBtn.classList.add("hidden");
+  } else if (info.runelite_downloaded) {
+    rlDetail.textContent =
+      "Downloaded by PortalNexus. Reinstalling downloads a fresh copy of " +
+      "RuneLite; your RuneLite settings and plugins are kept.";
+    rlBtn.classList.remove("hidden");
+  } else {
+    rlDetail.textContent =
+      "Not downloaded yet. PortalNexus downloads it the first time you play.";
+    rlBtn.classList.add("hidden");
+  }
+
+  const javaDetail = document.getElementById("maint-java-detail");
+  const javaBtn = document.getElementById("maint-java-btn");
+  if (info.jre_downloaded) {
+    const version = info.jre_version ? ` ${info.jre_version}` : "";
+    javaDetail.textContent =
+      `Java${version}, downloaded by PortalNexus.` +
+      (info.installed_runelite
+        ? " Not currently used: your installed RuneLite includes its own Java."
+        : "");
+    javaBtn.classList.remove("hidden");
+  } else {
+    javaDetail.textContent = info.installed_runelite
+      ? "Not needed: your installed RuneLite includes its own Java."
+      : "Not downloaded. PortalNexus uses the Java on this computer, or " +
+        "downloads Java 21 if none is found.";
+    javaBtn.classList.add("hidden");
   }
 }
 
